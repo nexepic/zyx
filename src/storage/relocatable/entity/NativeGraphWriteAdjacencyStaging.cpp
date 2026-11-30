@@ -351,6 +351,7 @@ namespace graph::storage {
 			BTreePageStore *reclaimer = nullptr;
 			std::function<const std::vector<IndexTreeMutationPoolRequest> &()> requests;
 			std::function<void()> force_fresh;
+            std::function<bool(SegmentId, size_t)> move_appends = {};
 		};
 		using PoolKey = uint64_t;
 		std::map<PoolKey, PoolDemand> demands;
@@ -415,7 +416,33 @@ namespace graph::storage {
 					[this, &staged] {
 						staged.plan = staged.index->planScalarIndexTransactionMutation(
 								snapshot_, staged.index_id, staged.operations, false, true, staged.leaf_value_layout);
-					}});
+					},
+                    [this, &staged](SegmentId source, size_t count) {
+                        auto &current = *staged.plan;
+                        auto next = staged.index->planScalarIndexTransactionMutation(snapshot_, staged.index_id,
+                            staged.operations, false, false, staged.leaf_value_layout, true);
+                        // Admit only a pure relocation of the append demand. Reclamation or a
+                        // changed replacement route may otherwise create new shared-pool debt.
+                        const auto sameFence = [&](const IndexTreeMutationPoolRequest &old) {
+                            const auto found = std::ranges::find(next.pool_requests, old.segment_id,
+                                &IndexTreeMutationPoolRequest::segment_id);
+                            const auto appends = old.segment_id == source ? 0U : old.appended_page_count;
+                            if (found == next.pool_requests.end())
+                                return !appends && old.expected_replacements.empty() && old.expected_retirements.empty();
+                            return found->appended_page_count == appends &&
+                                found->replacement_segment_id == old.replacement_segment_id &&
+                                found->expected_replacements == old.expected_replacements &&
+                                found->expected_retirements == old.expected_retirements;
+                        };
+                        if (!std::ranges::all_of(current.pool_requests, sameFence) ||
+                            !std::ranges::all_of(next.pool_requests, [&](const auto &candidate) {
+                                return std::ranges::find(current.pool_requests, candidate.segment_id,
+                                    &IndexTreeMutationPoolRequest::segment_id) != current.pool_requests.end();
+                            })) return false;
+                        staged.plan = std::move(next);
+                        debug::PerfTrace::addValue("native_graph.write.index_shared_pool.rerouted_appends", count);
+                        return true;
+                    }});
 		}
 		if (global_adjacency_plan_.has_value()) {
 			candidates.push_back({context_->indexes,
@@ -518,6 +545,39 @@ namespace graph::storage {
 				if (remainingDemand <= available->second) {
 					continue;
 				}
+                // A shared overload can be caused solely by multiple trees borrowing the same
+                // append pool. Move one append batch before retiring any reachable tree.
+                bool moved = false;
+                for (auto &[ordinal, frames] : contributions.at(key)) {
+                    auto &candidate = candidates[ordinal];
+                    if (!candidate.move_appends || forceFreshRebuilds.contains(ordinal)) continue;
+                    const auto &requests = candidate.requests();
+                    const auto source = std::ranges::find(requests, demand.segment_id,
+                        &IndexTreeMutationPoolRequest::segment_id);
+                    if (source == requests.end() || !source->appended_page_count) continue;
+                    const auto appends = source->appended_page_count;
+                    // One bounded retry for each plan. A denied retry leaves its original plan intact.
+                    auto retry = std::move(candidate.move_appends);
+                    try {
+                        if (!retry(demand.segment_id, appends)) continue;
+                    } catch (const query::execution::detail::ResourceAdmissionDenied &) {
+                        continue;
+                    }
+                    // Other contributions from this candidate may name the same destination.
+                    // The aggregate only needs the sum, and this is the first contribution
+                    // able to account for the complete append charge.
+                    auto &poolContributions = contributions.at(key);
+                    const auto charge = std::ranges::find_if(poolContributions, [&](const auto &entry) {
+                        return entry.first == ordinal && entry.second >= appends;
+                    });
+                    if (charge == poolContributions.end())
+                        fail(FormatError::FERR_INVALID_STATE, "native graph lost its append reservation");
+                    charge->second -= appends;
+                    moved = true;
+                    selected = true;
+                    break;
+                }
+                if (moved) continue;
 				std::optional<size_t> selectedOrdinal;
 				size_t selectedFrames = 0U;
 				for (const auto &[candidateOrdinal, requiredFrames]: contributions.at(key)) {
