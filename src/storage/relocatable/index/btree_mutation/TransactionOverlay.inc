@@ -406,7 +406,7 @@
 								  "relocatable transaction-local B+Tree overlay received an unknown scalar operation");
 		}
 
-		[[nodiscard]] BTreeStructuralMutationPlan buildPlan() {
+		[[nodiscard]] BTreeStructuralMutationPlan buildPlan(bool freshAppends = false) {
             flushPendingUpserts();
 			struct ExistingReplacement {
 				PageLocation location;
@@ -580,7 +580,7 @@
 					firstUnplaced = candidate;
 					return true;
 				};
-				if (!native_sink_ && !fresh_rebuild_applied_ && rebuiltDenseTree) {
+				if (!native_sink_ && !fresh_rebuild_applied_ && !freshAppends && rebuiltDenseTree) {
 					const size_t maximumCurrentPoolAppend =
 							std::min(liveVirtuals.size(), static_cast<size_t>(RSS_PAGE_POOL_DATA_FRAME_COUNT));
 					for (size_t candidate = maximumCurrentPoolAppend; candidate != 0U; --candidate) {
@@ -588,7 +588,7 @@
 							break;
 						}
 					}
-				} else if (!native_sink_ && !fresh_rebuild_applied_ &&
+				} else if (!native_sink_ && !fresh_rebuild_applied_ && !freshAppends &&
 						   liveVirtuals.size() <= static_cast<size_t>(RSS_PAGE_POOL_DATA_FRAME_COUNT)) {
 					// A single structural publication can safely use any current typed
 					// Index pool selected under the same metadata snapshot.
