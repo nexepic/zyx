@@ -1,0 +1,10 @@
+w1-split-same HANDLE_IDENTITIES plan 524450 stream 524450 write 524450 read 524450
+w8-split-same HANDLE_IDENTITIES plan 524483 stream 524483 write 524483 read 524483
+w1-split-after-stream HANDLE_IDENTITIES plan 524450 stream 524450 write 524484 read 524484
+w8-split-after-stream HANDLE_IDENTITIES plan 524483 stream 524483 write 524485 read 524485
+w1-split-after-write HANDLE_IDENTITIES plan 524450 stream 524450 write 524450 read 524484
+w8-split-after-write HANDLE_IDENTITIES plan 524483 stream 524483 write 524483 read 524485
+w1-singlefd-pass SINGLE_FD_TRIM capacity 29 length 35127296 -> 34996224
+w1-singlefd-stock-reconcile legacy open bypasses OFD; both-root recheck rejected without further changes
+w8-singlefd-pass SINGLE_FD_TRIM capacity 32 length 39714816 -> 39583744
+w8-singlefd-stock-reconcile legacy open bypasses OFD; both-root recheck rejected without further changes

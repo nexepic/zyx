@@ -1,0 +1,9 @@
+existing reader existing access prevents write lease
+existing writer existing access prevents write lease
+existing mapping after fd close existing access prevents write lease
+nonparticipating read through alias refused and break signalled; F_GETLEASE returns 0
+nonparticipating write through alias refused and break signalled; F_GETLEASE returns 2
+hybrid_census frames-only waited outside kernel open then succeeded only after release
+marker_sdk_probe view waited outside kernel open then succeeded only after release
+path replacement was allowed; original inode still leased
+kernel broke ignored lease after 45.83s; contender entered before holder closed

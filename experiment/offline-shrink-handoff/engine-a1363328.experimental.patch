@@ -1,0 +1,362 @@
+diff --git a/include/graph/storage/relocatable/allocation/SharedPagePoolAllocator.hpp b/include/graph/storage/relocatable/allocation/SharedPagePoolAllocator.hpp
+index ca2e2e0..3121edf 100644
+--- a/include/graph/storage/relocatable/allocation/SharedPagePoolAllocator.hpp
++++ b/include/graph/storage/relocatable/allocation/SharedPagePoolAllocator.hpp
+@@ -392,6 +392,10 @@ namespace graph::storage {
+ 		// typed-page validation without opening another reader pin.
+ 		[[nodiscard]] static uint8_t availableFrameCountUnderWrite(const StorageIO &io, uint64_t dataRegionOffset,
+ 																   const CatalogEntry &pool);
++        // ROW and hybrid fields share the Catalog kind/owner namespace, but not a pool.
++        [[nodiscard]] uint8_t rowPropertyAppendCapacity(const CatalogEntry &pool) const;
++        [[nodiscard]] static uint8_t rowPropertyAppendCapacityUnderWrite(
++            const StorageIO &io, uint64_t dataRegionOffset, const CatalogEntry &pool);
+ 		[[nodiscard]] static SharedPagePoolHeader readPoolHeader(const StorageIO &io, uint64_t dataRegionOffset,
+ 																 const CatalogEntry &entry);
+ 		void reconcileCurrentPools() const;
+diff --git a/src/storage/relocatable/allocation/SharedPagePoolAllocator.cpp b/src/storage/relocatable/allocation/SharedPagePoolAllocator.cpp
+index d684e6d..ad3afb2 100644
+--- a/src/storage/relocatable/allocation/SharedPagePoolAllocator.cpp
++++ b/src/storage/relocatable/allocation/SharedPagePoolAllocator.cpp
+@@ -1529,6 +1529,38 @@ namespace graph::storage {
+ 		return static_cast<uint8_t>(RSS_PAGE_POOL_DATA_FRAME_COUNT - std::popcount(header.allocated_frames));
+ 	}
+ 
++    uint8_t SharedPagePoolAllocator::rowPropertyAppendCapacity(const CatalogEntry &pool) const {
++        return rowPropertyAppendCapacityUnderWrite(*io_, data_region_offset_, pool);
++    }
++
++    uint8_t SharedPagePoolAllocator::rowPropertyAppendCapacityUnderWrite(
++        const StorageIO &io, uint64_t dataRegionOffset, const CatalogEntry &pool) {
++        if (pool.kind != SegmentKind::SGK_PROPERTY_PAGE_POOL || pool.state != SegmentState::SGS_SEALED) {
++            throwSharedPagePoolAllocatorError(FormatError::FERR_INVALID_STATE,
++                "relocatable ROW capacity requires a sealed Property pool");
++        }
++        const auto header = readPoolHeader(io, dataRegionOffset, pool);
++        const auto available = static_cast<uint8_t>(RSS_PAGE_POOL_DATA_FRAME_COUNT - std::popcount(header.allocated_frames));
++        if (available == 0U) return 0U;
++        const auto poolOffset = PhysicalSegmentAllocator::checkedSlotOffset(dataRegionOffset, pool.physical_slot);
++        bool containsHybrid = false;
++        for (uint8_t frame = RSS_PAGE_POOL_FIRST_DATA_FRAME; frame <= RSS_PAGE_POOL_DATA_FRAME_COUNT; ++frame) {
++            if (!SharedPagePoolFrameMap::isAllocated(header, frame)) continue;
++            const auto bytes = readTypedPage(io, poolOffset + uint64_t(frame) * RSS_PAGE_SIZE, pool.generation,
++                "relocatable Property append owner header is truncated");
++            const auto owner = PageOwnerHeaderCodec::decode(
++                std::span<const std::byte, RSS_PAGE_OWNER_HEADER_BYTES>(bytes.data(), RSS_PAGE_OWNER_HEADER_BYTES));
++            if (owner.generation != pool.generation || owner.owner_id != pool.owner_id ||
++                owner.committed_lsn < pool.committed_lsn ||
++                (owner.kind != PageOwnerKind::POK_PROPERTY && owner.kind != PageOwnerKind::POK_HYBRID_PROPERTY)) {
++                throwSharedPagePoolAllocatorError(FormatError::FERR_INVALID_STATE,
++                    "relocatable Property append destination has an incompatible owner");
++            }
++            containsHybrid = containsHybrid || owner.kind == PageOwnerKind::POK_HYBRID_PROPERTY;
++        }
++        return containsHybrid ? 0U : available;
++    }
++
+ 	void SharedPagePoolAllocator::reconcilePool(SegmentId segmentId) const {
+ 		metadata_.reconcileExistingPool(
+ 				segmentId, [this](const CatalogEntry &pool,
+diff --git a/src/storage/relocatable/entity/EntityPageStore.cpp b/src/storage/relocatable/entity/EntityPageStore.cpp
+index e300a2b..bacfce1 100644
+--- a/src/storage/relocatable/entity/EntityPageStore.cpp
++++ b/src/storage/relocatable/entity/EntityPageStore.cpp
+@@ -1087,7 +1087,8 @@ namespace graph::storage {
+ 			std::vector<PropertyPoolCapacity> capacities;
+ 			for (const CatalogEntry &pool:
+ 				 metadata_.findCurrentPropertyPagePools(snapshot, propertyOptions->page_owner_id)) {
+-				const size_t physicalFree = allocator_.availableFrameCount(pool);
++                const size_t physicalFree = snapshot.superblock().hybrid_property_descriptor_root.isValid()
++                    ? allocator_.rowPropertyAppendCapacity(pool) : allocator_.availableFrameCount(pool);
+ 				const size_t replacementFrames = replacementFramesByPool[pool.segment_id.value()];
+ 				// The metadata writer can move COW replacements from an exhausted
+ 				// source pool into a fresh compatible pool. Reserve existing frames
+diff --git a/src/storage/relocatable/metadata/RelocatableMetadataStoreGraphMutation.cpp b/src/storage/relocatable/metadata/RelocatableMetadataStoreGraphMutation.cpp
+index 5ce4e3b..7a022d6 100644
+--- a/src/storage/relocatable/metadata/RelocatableMetadataStoreGraphMutation.cpp
++++ b/src/storage/relocatable/metadata/RelocatableMetadataStoreGraphMutation.cpp
+@@ -1990,8 +1990,9 @@ namespace graph::storage {
+ 			if (appendsExisting) {
+ 				const CatalogEntry visible = catalog_.find(current, request.expected_pool.segment_id);
+ 				const size_t replacementFrames = propertyReplacementFramesByPool[visible.segment_id.value()];
+-				const size_t availableFrames = SharedPagePoolAllocator::availableFrameCountUnderWrite(
+-						*io_, current.data_region_offset, visible);
++                const size_t availableFrames = current.hybrid_property_descriptor_root.isValid()
++                    ? SharedPagePoolAllocator::rowPropertyAppendCapacityUnderWrite(*io_, current.data_region_offset, visible)
++                    : SharedPagePoolAllocator::availableFrameCountUnderWrite(*io_, current.data_region_offset, visible);
+ 				const bool invalidCapacity = request.page_property_keys.size() > availableFrames ||
+ 											 replacementFrames > availableFrames - request.page_property_keys.size();
+ 				const uint8_t invalidPool =
+diff --git a/src/storage/relocatable/metadata/RelocatableMetadataStoreHybridMutation.cpp b/src/storage/relocatable/metadata/RelocatableMetadataStoreHybridMutation.cpp
+index 2525f88..8c16bcc 100644
+--- a/src/storage/relocatable/metadata/RelocatableMetadataStoreHybridMutation.cpp
++++ b/src/storage/relocatable/metadata/RelocatableMetadataStoreHybridMutation.cpp
+@@ -80,7 +80,11 @@ Superblock RelocatableMetadataStore::mutateHybridPropertyColumns(const NativeHyb
+         "native column publication has a stale or foreign source fence");
+     auto source = snapshots_.pinCurrentUnderWrite(writer, current);
+     MetadataWriteBatch batch(metadata_page_pool_, current, checkpointLsn, request.memory);
+-    HybridPropertyPoolPlacement placement(*this, batch, writer, source, request.first_slot, request.last_slot, request.memory, check);
++    // Deletion also changes system Index roots that can live in ordinary
++    // mixed-owner pools. A valid shared pool is an input, not a private COW
++    // destination; use a dedicated pool instead of adding to the shared one.
++    HybridPropertyPoolPlacement placement(*this, batch, writer, source, request.first_slot, request.last_slot,
++        request.memory, check, /*skipMixedIndexPools=*/!request.owner_deletions.empty());
+     NativeHybridChangedOwners changedOwners;
+     if (!prepareHybridPropertyColumns(batch, writer, source, request, replacements,
+         sourcePages, sourceTrees, sourceValues, sourceEntities, sourceLabels, placement,
+@@ -637,6 +641,14 @@ bool RelocatableMetadataStore::prepareHybridPropertyColumns(MetadataWriteBatch &
+                 affectedOwners.push_back(owner);
+             }
+         };
++        // Delete-only preparation visits authenticated groups once; each group uses a
++        // fixed 64-bit owner mask and group-local encoded rows. The transaction still
++        // shares one budget for accumulated images and publishes one final root.
++        const bool groupBoundedDelete = coldDeletion && replacements.empty() &&
++            request.pending_owner_additions.empty();
++        if (groupBoundedDelete)
++            require(coldSourceGroups.size() <= request.owner_deletions.size(),
++                "cold deletion groups exceed their authenticated owner requests");
+         for (const auto &cell : replacements) affect(cell.owner);
+         size_t emittedMemberships = 0;
+         for (const auto &work : coldSourceGroups) {
+@@ -672,8 +684,9 @@ bool RelocatableMetadataStore::prepareHybridPropertyColumns(MetadataWriteBatch &
+         for (const auto owner : groupPending)
+             pendingOwners |= UINT64_C(1) << hybridPropertySlotFor(owner);
+         coldOwners |= structuralOwners | deletedOwners | pendingOwners;
+-        for (unsigned slot = 0; slot < 64; ++slot) if (coldOwners & (UINT64_C(1) << slot))
+-            affect({work.source.owner_kind, (work.source.group_id - 1U) * 64U + slot + 1U});
++        if (!groupBoundedDelete)
++            for (unsigned slot = 0; slot < 64; ++slot) if (coldOwners & (UINT64_C(1) << slot))
++                affect({work.source.owner_kind, (work.source.group_id - 1U) * 64U + slot + 1U});
+         struct PreparedRow { EntityPropertyKey owner; SlottedSlotReference reference; HybridColdRowInput row; };
+         utils::OwnedVector<std::pmr::vector<std::byte>> roots{
+             utils::OwnedPmrAllocator<std::pmr::vector<std::byte>>(request.memory)};
+@@ -1704,6 +1717,16 @@ Superblock RelocatableMetadataStore::relocateHybridPropertyFieldPool(const Nativ
+     const auto sourcePool = catalog_.find(current, request.source_segment);
+     require(sourcePool.kind == SegmentKind::SGK_PROPERTY_PAGE_POOL && sourcePool.state == SegmentState::SGS_SEALED &&
+         allocator_.isAllocated(current, sourcePool.physical_slot), "native field relocation requires a sealed allocated property pool");
++    const bool reuseProbe = std::getenv("ZYX_TEST_REUSE_PROPERTY_POOLS");
++    if (reuseProbe) {
++        const auto bytes=io_->fileSize();
++        require((current.flags & RSS_SUPERBLOCK_FLAG_SCAN_COMPLETE) &&
++            !(current.flags & RSS_SUPERBLOCK_FLAG_SCAN_BUILDING) &&
++            bytes>current.data_region_offset && (bytes-current.data_region_offset)%RSS_SEGMENT_SIZE==0 &&
++            sourcePool.physical_slot.value()>(bytes-current.data_region_offset)/RSS_SEGMENT_SIZE-4U &&
++            request.last_slot<sourcePool.physical_slot && snapshots_.activeSnapshotCount()==0,
++            "isolated existing property route requires exact near-tail and no pins");
++    }
+     auto source = snapshots_.pinCurrentUnderWrite(writer, current);
+     MetadataWriteBatch batch(metadata_page_pool_, current, checkpointLsn, request.memory);
+     batch.reserveDataSlot(sourcePool.physical_slot);
+@@ -1739,7 +1762,132 @@ Superblock RelocatableMetadataStore::relocateHybridPropertyFieldPool(const Nativ
+     utils::OwnedVector<PageLocation> published{utils::OwnedPmrAllocator<PageLocation>(request.memory)};
+     published.reserve(images.size());
+     std::optional<CatalogEntry> destination;
+-    if (!images.empty()) {
++    if (reuseProbe && !images.empty()) {
++        require(std::all_of(images.begin(),images.end(),[](const auto &im){
++            return im.kind==PageOwnerKind::POK_HYBRID_PROPERTY;
++        }),"isolated existing property probe refuses ROW and mixed sources");
++        struct Candidate { CatalogEntry pool; size_t capacity=0; size_t order=0; };
++        std::array<Candidate,3> selected{};
++        HybridPropertyPoolPlacement placement(*this,batch,writer,source,request.first_slot,request.last_slot,
++            request.memory,check);
++        const auto eligible=[&](const CatalogEntry &e){
++            return e.state==SegmentState::SGS_SEALED && e.kind==SegmentKind::SGK_PROPERTY_PAGE_POOL &&
++               e.owner_id==sourcePool.owner_id && e.physical_slot>=request.first_slot &&
++               e.physical_slot<=request.last_slot && e.physical_slot<sourcePool.physical_slot;
++        };
++        size_t exact=0;
++        const auto tryPool=[&](const CatalogEntry &e){
++            check();++exact;
++            placement.candidate(e.segment_id,e.kind,e.owner_id,true);
++            auto found=std::find_if(placement.reservations_.begin(),placement.reservations_.end(),
++                [&](const auto &value){return value.pool.segment_id==e.segment_id;});
++            if(found==placement.reservations_.end() || !found->capacity) return size_t{0};
++            const size_t capacity=found->capacity;
++            Candidate next{e,capacity};
++            for(auto &best:selected) if(next.capacity>best.capacity) std::swap(next,best);
++            return capacity;
++        };
++        const auto known=[&](){return selected[0].capacity+selected[1].capacity+selected[2].capacity;};
++        if(std::getenv("ZYX_TEST_RANK_PROPERTY_TARGETS")){
++            const size_t poolCap=std::getenv("ZYX_TEST_CAP_PROPERTY_MAP")?8U:512U;
++            const size_t routeCap=std::getenv("ZYX_TEST_CAP_PROPERTY_ROUTES")?8U:131072U;
++            const size_t probeCap=std::getenv("ZYX_TEST_CAP_PROPERTY_PROBES")?2U:32U;
++            utils::OwnedMap<uint64_t,Candidate> bounds{utils::OwnedPmrAllocator<std::pair<const uint64_t,Candidate>>(request.memory)};
++            bool complete=true;
++            catalog_.visit(current,[&](const CatalogEntry &e){
++                check();
++                if(!complete || !eligible(e) || !allocator_.isAllocated(current,e.physical_slot)) return;
++                if(bounds.size()==poolCap){complete=false;return;}
++                bounds.emplace(e.segment_id.value(),Candidate{e,RSS_PAGE_POOL_DATA_FRAME_COUNT,bounds.size()});
++            });
++            size_t nRoutes=0;
++            bool valid=true;
++            if(complete) complete=visitPageLocationsUntil(source,[&](const PageLocation &route){
++                check();
++                if(++nRoutes>routeCap) return false;
++                auto it=bounds.find(route.segment_id.value());
++                if(it==bounds.end()) return true;
++                if(!route.page_index || route.page_index>RSS_PAGE_POOL_DATA_FRAME_COUNT ||
++                    route.generation!=it->second.pool.generation || it->second.capacity==0){
++                    valid=false;return false;
++                }
++                --it->second.capacity;return true;
++            });
++            if(!complete || !valid){
++                std::fprintf(stderr,"rank=unknown exact=0 routes=%zu candidates=%zu\n",nRoutes,bounds.size());
++                return current;
++            }
++            utils::OwnedVector<Candidate> ordered{utils::OwnedPmrAllocator<Candidate>(request.memory)};
++            ordered.reserve(bounds.size());
++            for(const auto &[id,value]:bounds) if(value.capacity) ordered.push_back(value);
++            bounds.clear();
++            std::sort(ordered.begin(),ordered.end(),[](const auto &l,const auto &r){
++                return l.capacity!=r.capacity?l.capacity>r.capacity:l.order<r.order;
++            });
++            const auto optimistic=[&](size_t start){
++                std::array<size_t,3> top{selected[0].capacity,selected[1].capacity,selected[2].capacity};
++                for(size_t i=start;i<ordered.size() && i<start+top.size();++i){
++                    size_t cap=ordered[i].capacity;
++                    for(auto &best:top) if(cap>best) std::swap(cap,best);
++                }
++                return top[0]+top[1]+top[2];
++            };
++            size_t i=0;
++            while(known()<images.size() && optimistic(i)>=images.size() && i<ordered.size() && exact<probeCap){
++                const auto cap=tryPool(ordered[i].pool);
++                require(cap<=ordered[i].capacity,"exact exceeds optimistic capacity");
++                ++i;
++            }
++            const auto upper=optimistic(i);
++            std::fprintf(stderr,"rank=%s exact=%zu routes=%zu candidates=%zu known=%zu upper=%zu\n",
++                known()>=images.size()?"fits":upper<images.size()?"reject":"unknown",
++                exact,nRoutes,ordered.size(),known(),upper);
++        } else {
++            catalog_.visit(current,[&](const CatalogEntry &e){if(eligible(e)) (void)tryPool(e);});
++            std::fprintf(stderr,"rank=exhaustive exact=%zu known=%zu\n",exact,known());
++        }
++        if(known()<images.size()) return current;
++        utils::OwnedHeapReservation payloadCredit(request.memory, images.size() *
++            (utils::detail::standardAllocatorRequestBytes(RSS_PAGE_OWNER_MAX_PAYLOAD_BYTES, alignof(std::byte)) +
++              3U * utils::detail::standardContainerProxyBytes()));
++        utils::OwnedVector<SharedPagePoolPreparedAppend> appends{utils::OwnedPmrAllocator<SharedPagePoolPreparedAppend>(request.memory)};
++        appends.reserve(images.size());
++        std::array<size_t,3> counts{};size_t p=0;
++        for(size_t i=0;i<selected.size() && p<images.size();++i){
++            const auto &pool=selected[i].pool;
++            const size_t count=std::min(selected[i].capacity,images.size()-p);
++            counts[i]=count;
++            auto reservation=std::find_if(placement.reservations_.begin(),placement.reservations_.end(),
++                [&](const auto &v){return v.pool.segment_id==pool.segment_id;});
++            require(reservation!=placement.reservations_.end() && reservation->capacity>=count &&
++                !reservation->assigned && count>0,"isolated property destination reservation mismatch");
++            reservation->assigned=count;
++            for(size_t j=0;j<count;++j){
++                check();
++                auto &value=std::get<HybridPropertyPageImage>(images[p++].page);
++                const auto id=value.pageId();
++                const PageOwnerHeader owner{id,pool.owner_id,PageOwnerKind::POK_HYBRID_PROPERTY,0,
++                    RSS_PAGE_OWNER_MAX_PAYLOAD_BYTES,pool.generation,batch.checkpointLsn()};
++                utils::OwnedHeapReservation referenceCredit(request.memory);
++                auto page=std::move(value).bindPrivateOwner(owner,pool,batch.checkpointLsn(),
++                    [&](size_t bytes){referenceCredit.set(bytes);});
++                const auto bytes=page.serializeOwned(request.memory);
++                SharedPagePoolPreparedAppend append;
++                append.owner=owner;append.free_bytes=page.stats().contiguous_free_bytes;
++                append.payload.assign(bytes.begin(),bytes.end());appends.push_back(std::move(append));
++                published.push_back({id,pool.segment_id,0,pool.generation,page.stats().contiguous_free_bytes});
++            }
++        }
++        p=0;
++        for(size_t i=0;i<selected.size() && counts[i]>0;++i){
++            const auto &pool=selected[i].pool;
++            std::fprintf(stderr,"property_destination_slot=%llu frames=%zu\n",
++                static_cast<unsigned long long>(pool.physical_slot.value()),counts[i]);
++            placement.write(pool,std::span(appends).subspan(p,counts[i]),std::span(published).subspan(p,counts[i]),true);
++            p+=counts[i];
++        }
++        require(p==images.size(),"incomplete isolated existing property destination coverage");
++    } else if (!images.empty()) {
+         std::optional<uint64_t> nextSlot = request.first_slot.value();
+         while (nextSlot) {
+             const auto free = allocator_.findFirstFree(current, PhysicalSlotId(*nextSlot), request.last_slot); if (!free) break;
+@@ -1831,7 +1979,14 @@ Superblock RelocatableMetadataStore::relocateHybridPropertyIndexPool(const Nativ
+         "native index relocation has a stale or foreign source fence");
+     const auto sourcePool = catalog_.find(current, request.source_segment);
+     const bool nativeNamespace = isHybridPropertyIndexId(sourcePool.owner_id);
+-    require(sourcePool.kind == SegmentKind::SGK_INDEX_PAGE_POOL && (nativeNamespace || privateBuilding) &&
++    const uint64_t bytes = io_->fileSize();
++    const bool ordinaryClone = !nativeNamespace && !privateBuilding &&
++        (current.flags & RSS_SUPERBLOCK_FLAG_SCAN_COMPLETE) &&
++        bytes > current.data_region_offset &&
++        (bytes - current.data_region_offset) % RSS_SEGMENT_SIZE == 0 &&
++        sourcePool.physical_slot.value() == (bytes - current.data_region_offset) / RSS_SEGMENT_SIZE &&
++        request.last_slot < sourcePool.physical_slot && snapshots_.activeSnapshotCount() == 0;
++    require(sourcePool.kind == SegmentKind::SGK_INDEX_PAGE_POOL && (nativeNamespace || privateBuilding || ordinaryClone) &&
+         sourcePool.state == SegmentState::SGS_SEALED && sourcePool.generation.value() < UINT64_MAX &&
+         allocator_.isAllocated(current, sourcePool.physical_slot), "native index relocation requires a sealed allocated native directory pool");
+     HybridPropertyDescriptor descriptor;
+@@ -1848,6 +2003,26 @@ Superblock RelocatableMetadataStore::relocateHybridPropertyIndexPool(const Nativ
+             "native index relocation has no matching descriptor namespace root");
+     }
+     auto source = snapshots_.pinCurrentUnderWrite(writer, current);
++    if (ordinaryClone) {
++        // Scoped prototype: exact system-created membership definition only.
++        // No generalized ordinary-index admission, mixed pages, or live use.
++        SystemCatalog schema(sourceTrees, *this);
++        const auto definition = schema.findIndexDefinitionById(source, sourcePool.owner_id);
++        require(definition && definition->name == "__zyx_node_membership" &&
++            definition->kind == IndexDefinitionKind::IDK_LABEL &&
++            definition->entity_kind == IndexDefinitionEntityKind::IDEK_NODE &&
++            definition->property_names.empty() && definition->label_token_id == 0,
++            "offline prototype requires authenticated system node membership definition");
++        const auto route = locations_.findPageOptional(current, expectedRoot->root_page_id);
++        require(route && route->segment_id == sourcePool.segment_id &&
++            route->generation == sourcePool.generation && route->generation == expectedRoot->root_generation,
++            "offline prototype requires the exact authenticated terminal root");
++        const auto root = sourceTrees.read(source, expectedRoot->root_page_id).header();
++        require(root.page_id == expectedRoot->root_page_id && root.index_id == sourcePool.owner_id &&
++            root.generation == route->generation && root.level > 0 &&
++            !root.left_sibling.isValid() && !root.right_sibling.isValid(),
++            "offline prototype found a mismatched membership root");
++    }
+     MetadataWriteBatch batch(metadata_page_pool_, current, checkpointLsn, request.memory);
+     batch.reserveDataSlot(sourcePool.physical_slot);
+     SharedPagePoolAllocator sourcePools(io_, *this, source);
+@@ -1866,6 +2041,9 @@ Superblock RelocatableMetadataStore::relocateHybridPropertyIndexPool(const Nativ
+             "native index relocation has a mismatched page namespace or physical epoch");
+         images.push_back(std::move(page));
+     }
++    if (ordinaryClone) require(std::any_of(images.begin(), images.end(),
++        [&](const auto &page) { return page.header().page_id == expectedRoot->root_page_id; }),
++        "offline prototype cannot evacuate a membership pool without its current root");
+     debug::PerfTrace::addValue("native_graph.hybrid.relocation_private_index_frames", int64_t(images.size())); check();
+     utils::OwnedVector<PageLocation> published{utils::OwnedPmrAllocator<PageLocation>(request.memory)};
+     published.reserve(images.size());
+@@ -1874,7 +2052,7 @@ Superblock RelocatableMetadataStore::relocateHybridPropertyIndexPool(const Nativ
+         request.memory, check, true);
+     bool existingDestination = false;
+     utils::OwnedMap<uint64_t, uint8_t> currentFrames;
+-    if (privateBuilding && !images.empty()) {
++    if ((privateBuilding || ordinaryClone) && !images.empty()) {
+         // Advisory upper bounds on free capacity, streamed once in directory
+         // order. These counts can only reject candidates; selected destinations
+         // still authenticate all owners, bitmaps, routes and pinned versions.
+@@ -1885,7 +2063,7 @@ Superblock RelocatableMetadataStore::relocateHybridPropertyIndexPool(const Nativ
+         }));
+     }
+     if (!images.empty()) {
+-        if (privateBuilding) catalog_.visit(current, [&](const CatalogEntry &entry) {
++        if (privateBuilding || ordinaryClone) catalog_.visit(current, [&](const CatalogEntry &entry) {
+             check();
+             if (destination || entry.segment_id == sourcePool.segment_id || entry.kind != SegmentKind::SGK_INDEX_PAGE_POOL ||
+                 entry.owner_id != sourcePool.owner_id || entry.state != SegmentState::SGS_SEALED ||
+@@ -1903,6 +2081,7 @@ Superblock RelocatableMetadataStore::relocateHybridPropertyIndexPool(const Nativ
+                 candidate->assigned = images.size(); destination = candidate->pool; existingDestination = true;
+             }
+         });
++        if (ordinaryClone && !destination) return current;
+         std::optional<uint64_t> nextSlot = destination ? std::nullopt : std::optional(request.first_slot.value());
+         while (nextSlot) {
+             const auto free = allocator_.findFirstFree(current, PhysicalSlotId(*nextSlot), request.last_slot); if (!free) break;

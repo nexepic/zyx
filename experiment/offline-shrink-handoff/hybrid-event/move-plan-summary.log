@@ -1,0 +1,6 @@
+W1 budget=13 MOVE_FORECAST gen 5738 payload_frames 5 gross 6 final 8 decision UNKNOWN placement_reads 7651336 next_id 34814 id_census_reads 15392768 upstream_reads 651264 route_reads 32768 private_bytes 24576 durable_writes 0 ids=3,5,6475,30236,33945,34814,
+W1 budget=14 MOVE_FORECAST gen 5738 payload_frames 5 gross 6 final 8 decision STAGE_FITS placement_reads 7651336 next_id 34814 id_census_reads 15392768 upstream_reads 651264 route_reads 32768 private_bytes 24576 durable_writes 0 ids=3,5,6475,30236,33945,34814,
+W1: verified 5 ordered placements and three negative cells, masters unchanged.
+W8 budget=16 MOVE_FORECAST gen 3217 payload_frames 21 gross 8 final 9 decision UNKNOWN placement_reads 9523208 next_id 15529 id_census_reads 15409152 upstream_reads 704512 route_reads 36864 private_bytes 32768 durable_writes 0 ids=3,5,1750,6475,10492,10834,15528,15529,
+W8 budget=17 MOVE_FORECAST gen 3217 payload_frames 21 gross 8 final 9 decision STAGE_FITS placement_reads 9523208 next_id 15529 id_census_reads 15409152 upstream_reads 704512 route_reads 36864 private_bytes 32768 durable_writes 0 ids=3,5,1750,6475,10492,10834,15528,15529,
+W8: verified 21 ordered placements and three negative cells, masters unchanged.

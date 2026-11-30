@@ -1,0 +1,6 @@
+W1 legacy-reader-already-open: verified
+W8 legacy-reader-already-open: verified
+W1 uncontended: verified
+W1 legacy-opens-after-plan: verified
+W8 legacy-opens-after-plan: verified
+W8 uncontended: verified

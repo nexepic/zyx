@@ -1,0 +1,4 @@
+CHECKED generation 3219 slots 301 eof 39583744
+OUTSIDE_EOF root 3218 catalog slot 302 owned 1
+OUTSIDE_EOF root 3218 retire-queue slot 302 owned 1
+CHECKED generation 3218 slots 301 eof 39583744

@@ -1,0 +1,6 @@
+w1 COMPOSE_METADATA_FITS claims 29 release 14 eof 35127296 predicted_eof 34996224 next_id 34827 logical_reads 25784328 simulated_bytes 118784 source_reads 25784328 shadow_reads 942080 source_writes 0
+w8 COMPOSE_METADATA_FITS claims 32 release 14 eof 39714816 predicted_eof 39583744 next_id 15543 logical_reads 27709448 simulated_bytes 131072 source_reads 27709448 shadow_reads 933888 source_writes 0
+w1 FRONTIER_NEGATIVE typed_max 34813 orphan_route_max 134813 guarded_next_id 34814 shared_parent 179:21 child 46:6 -> 11:10 eof 35127296
+w1: zero source writes, strict native and both graph versions match
+w8 FRONTIER_NEGATIVE typed_max 15528 orphan_route_max 115528 guarded_next_id 15529 shared_parent 192:30 child 54:20 -> 11:21 eof 39714816
+w8: zero source writes, strict native and both graph versions match

@@ -1,0 +1,6 @@
+W1: no retry/no trim on all three pre-truncate faults; modeled lost root write leaves old root 5739 owning missing suffix only if truncation is incorrectly continued.
+W1 OUTSIDE_EOF root 5739 catalog slot 267 owned 1
+W1 OUTSIDE_EOF root 5739 retire-queue slot 267 owned 1
+W8: no retry/no trim on all three pre-truncate faults; modeled lost root write leaves old root 3218 owning missing suffix only if truncation is incorrectly continued.
+W8 OUTSIDE_EOF root 3218 catalog slot 302 owned 1
+W8 OUTSIDE_EOF root 3218 retire-queue slot 302 owned 1

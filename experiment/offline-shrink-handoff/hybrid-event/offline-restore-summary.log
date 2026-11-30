@@ -1,0 +1,2 @@
+W1 backup/restore A 80,000, source B 80,001; new result 35127296->34996224; fault no truncate or publication; sampled source+backup+work 105381888 allocated B
+W8 backup/restore A 80,000, source B 80,001; new result 39714816->39583744; fault no truncate or publication; sampled source+backup+work 119144448 allocated B

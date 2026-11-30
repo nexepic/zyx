@@ -1,0 +1,10 @@
+version-0 fresh refused, restored copy refused, no writes
+flag-0 fresh refused, restored copy refused, no writes
+torn-0 fallback COUNT 1
+version-1 fresh refused, restored copy refused, no writes
+flag-1 fresh refused, restored copy refused, no writes
+torn-1 fallback COUNT 0
+open-idle WRITE_REFUSED unsupported authenticated relocatable superblock version
+prepared WRITE_REFUSED unsupported authenticated relocatable superblock version
+pinned AFTER_PIN_REFUSED unsupported authenticated relocatable superblock version
+publishing COMMIT_ACK
