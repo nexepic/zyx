@@ -107,12 +107,19 @@
 			std::optional<detail::BoundExecutionProgram> bound_program{};
 		};
 
+		struct CertifiedFilterDemand {
+			const logical::LogicalOperator &filter;
+			std::span<const std::string_view> fields;
+		};
+
 		struct ExecutionTaskState {
+			const CertifiedFilterDemand *certified_filter_demand = nullptr;
 			LogicalPlanReadRuntimeStats stats;
 			const LogicalPlanReadRow *injected_row = nullptr;
 			const ScopedPropertyColumns *property_columns = nullptr;
 			detail::BoundExpressionInputs *bound_inputs = nullptr;
 			const logical::LogicalSort *topk_sort = nullptr;
+			bool suppress_certified_filter = false;
 			size_t topk_rows = 0U;
 		};
 

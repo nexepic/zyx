@@ -332,6 +332,21 @@
 													  !filterScan->getRangePredicates().empty() ||
 													  filterScan->getCompositeEquality().has_value());
 					const bool forwardsDirectColumns = columnReceiver && columnReceiver->filterOwner == &op;
+
+					if (filterScan && !hasIndexableScanShape && !columnReceiver) {
+						const auto emit = [&](LogicalPlanReadRow row) {
+							if (!chargedReceiver) return visitor(std::move(row));
+							MaterializedByteReservation charge(&state.shared.materialized_budget);
+							charge.set(logicalReadRowBytes(row, state.shared.context));
+							return (*chargedReceiver)(std::move(row), std::move(charge));
+						};
+						if (const auto completed = tryVisitCertifiedScalarFilter(*filterScan, *filter.getPredicate(), state, emit,
+								[&](LogicalPlanReadRow row) {
+									return acceptFilteredRow(std::move(row), MaterializedByteReservation(&state.shared.materialized_budget));
+								}, state.task.certified_filter_demand && &state.task.certified_filter_demand->filter == &op
+									? state.task.certified_filter_demand->fields : std::span<const std::string_view>{},
+								true); completed.has_value()) return *completed;
+					}
 					if (!hasIndexableScanShape && !forwardsDirectColumns) {
 						const std::vector<const expressions::Expression *> candidates{filter.getPredicate().get()};
 						const std::vector<const expressions::Expression *> propertyExpressions =
@@ -702,6 +717,50 @@
 							return finishDistinct(visitOperator(input, state, emitScalarPathRow));
 						}
 					}
+
+					const auto *sort = dynamic_cast<const logical::LogicalSort *>(&projectChild);
+					const auto *filter = dynamic_cast<const logical::LogicalFilter *>(
+						sort ? &requireOnlyChild(*sort) : &projectChild);
+					detail::BudgetMemoryResource demandMemory(state.shared.materialized_budget);
+					std::pmr::vector<std::string_view> demanded(&demandMemory);
+					std::optional<CertifiedFilterDemand> orderedDemand;
+					if (filter && filter->getPredicate() && !project.isDistinct()) {
+						const auto *scan = dynamic_cast<const logical::LogicalNodeScan *>(&requireOnlyChild(*filter));
+						if (scan && state.shared.allow_cross_row_entity_batches && state.shared.snapshot.hasImmutableReadIdentity() &&
+							!state.task.suppress_certified_filter && state.shared.materialized_budget.available() >= 4U * 1024U * 1024U &&
+							canDeferCertifiedFields(state)) {
+							bool applicable = items.size() <= 16U;
+							try {
+								for (const auto &item : items) {
+									const auto *ref = dynamic_cast<const expressions::VariableReferenceExpression *>(item.expression.get());
+									if (!ref || !ref->hasProperty() || ref->getVariableName() != scan->getVariable()) {
+										applicable = false; break;
+									}
+									demanded.push_back(ref->getPropertyName());
+								}
+							} catch (const MaterializedByteLimitExceeded &) { applicable = false; }
+							if (applicable && !demanded.empty()) {
+								if (sort) {
+									// Only pass the demand through a single Sort to
+									// this exact Filter. Sort retains ordinary, charged row caches.
+									orderedDemand.emplace(CertifiedFilterDemand{*filter, demanded});
+								} else {
+									const auto completed = tryVisitCertifiedScalarFilter(*scan, *filter->getPredicate(), state,
+										emitProjectedRow, [&](LogicalPlanReadRow row) {
+											return booleanOrNull(evaluateScalarExpression(*filter->getPredicate(), row, state)) != true ||
+												emitProjectedRow(std::move(row));
+										}, demanded);
+									if (completed.has_value()) return finishDistinct(*completed);
+								}
+							}
+						}
+					}
+					struct RestoreCertifiedFilterDemand {
+						ExecutionTaskState &task;
+						const CertifiedFilterDemand *previous;
+						~RestoreCertifiedFilterDemand() { task.certified_filter_demand = previous; }
+					} restoreDemand{state.task, state.task.certified_filter_demand};
+					if (orderedDemand) state.task.certified_filter_demand = &*orderedDemand;
 					std::vector<const expressions::Expression *> projectionCandidates;
 					projectionCandidates.reserve(items.size());
 					for (const logical::LogicalProjectItem &item: items) {

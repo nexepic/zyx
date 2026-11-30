@@ -1,3 +1,282 @@
+		[[nodiscard]] bool canDeferCertifiedFields(const ExecutionState &state) {
+			const auto *provider = dynamic_cast<const storage::LogicalGraphNodeScanProvider *>(&state.shared.snapshot);
+			return provider && provider->canReuseVerifiedColumnBatches();
+		}
+
+		// The filter borrows a synchronous, snapshot-bound source and requests only
+		// predicate fields. Projection above it still runs on the established row
+		// interface, where it can batch the surviving references.
+		[[nodiscard]] std::optional<bool> tryVisitCertifiedScalarFilter(
+				const logical::LogicalNodeScan &scan, const expressions::Expression &predicate,
+				ExecutionState &state, const InternalVisitor &survivor, const InternalVisitor &scalarFilter,
+				std::span<const std::string_view> demanded = {}, bool scalarDemandOnly = false) {
+			const size_t admissionHeadroom = (demanded.empty() ? 2U : 4U) * 1024U * 1024U;
+			auto &snapshot = state.shared.snapshot;
+			auto &budget = state.shared.materialized_budget;
+			if (!state.shared.allow_deferred_entity_refs || !state.shared.allow_cross_row_entity_batches ||
+				state.task.suppress_certified_filter || !snapshot.hasImmutableReadIdentity() ||
+				!snapshot.supportsNodePropertyCellBatches() || budget.available() < admissionHeadroom ||
+				scan.getLabels().size() != 1U || !scan.getParameterPropertyPredicates().empty() ||
+				!scan.getPropertyPredicates().empty() || !scan.getRangePredicates().empty() ||
+				scan.getCompositeEquality().has_value() ||
+				!scan.getChildren().empty() || scan.getVariable().empty()) return std::nullopt;
+			const auto *provider = dynamic_cast<const storage::LogicalGraphNodeScanProvider *>(&snapshot);
+			if (!provider || (!demanded.empty() && !provider->canReuseVerifiedColumnBatches())) return std::nullopt;
+
+			using Op = expressions::BinaryOperatorType;
+			using ColOp = detail::ColumnPredicateOp;
+			struct Term { size_t column; ColOp comparison; PropertyValue expected; };
+			detail::BudgetMemoryResource memory(budget);
+			std::pmr::vector<std::string_view> keys(&memory);
+			std::pmr::vector<Term> terms(&memory);
+			std::pmr::vector<std::string_view> declared(&memory), deferred(&memory);
+			struct DemandBinding { std::string_view key; size_t ordinal; bool predicate; };
+			std::pmr::vector<DemandBinding> demandBindings(&memory);
+			const auto bind = [&](auto &&self, const expressions::Expression *part, unsigned depth) -> bool {
+				const auto *binary = dynamic_cast<const expressions::BinaryOpExpression *>(part);
+				if (!binary || depth == 32U || terms.size() == 16U) return false;
+				const auto op = binary->getOperator();
+				if (op == Op::BOP_AND)
+					return self(self, binary->getLeft(), depth + 1U) && self(self, binary->getRight(), depth + 1U);
+				const auto *property = dynamic_cast<const expressions::VariableReferenceExpression *>(binary->getLeft());
+				if (!property || !property->hasProperty() || property->getVariableName() != scan.getVariable())
+					return false;
+				PropertyValue expected;
+				if (const auto *parameter = dynamic_cast<const expressions::ParameterExpression *>(binary->getRight())) {
+					if (!state.shared.context) return false;
+					const auto &parameters = state.shared.context->parameters;
+					const auto value = parameters.find(parameter->getParameterName());
+					if (value == parameters.end()) return false;  // Preserve lazy missing-parameter errors.
+					if (value->second.getType() != PropertyType::INTEGER && value->second.getType() != PropertyType::DOUBLE)
+						return false;
+					expected = value->second;
+				} else if (const auto *literal = dynamic_cast<const expressions::LiteralExpression *>(binary->getRight())) {
+					if (literal->isInteger()) expected = PropertyValue(literal->getIntegerValue());
+					else if (literal->isDouble()) expected = PropertyValue(literal->getDoubleValue());
+					else return false;
+				} else return false;
+				ColOp comparison;
+				switch (op) {
+					case Op::BOP_EQUAL: comparison = ColOp::CPO_EQUAL; break;
+					case Op::BOP_NOT_EQUAL: comparison = ColOp::CPO_NOT_EQUAL; break;
+					case Op::BOP_LESS: comparison = ColOp::CPO_LESS; break;
+					case Op::BOP_LESS_EQUAL: comparison = ColOp::CPO_LESS_EQUAL; break;
+					case Op::BOP_GREATER: comparison = ColOp::CPO_GREATER; break;
+					case Op::BOP_GREATER_EQUAL: comparison = ColOp::CPO_GREATER_EQUAL; break;
+					default: return false;
+				}
+				const auto key = std::string_view(property->getPropertyName());
+				auto it = std::ranges::find(keys, key);
+				const size_t column = static_cast<size_t>(it - keys.begin());
+				if (it == keys.end()) keys.push_back(key);
+				terms.push_back({column, comparison, std::move(expected)});
+				return true;
+			};
+			try {
+				if (!bind(bind, &predicate, 0U) || keys.empty() || demanded.size() > 16U) return std::nullopt;
+				if (!demanded.empty()) {
+					declared.assign(keys.begin(), keys.end());
+					for (const auto field : demanded) {
+						const auto existing = std::ranges::find(keys, field);
+						if (existing != keys.end()) {
+							demandBindings.push_back({field, static_cast<size_t>(existing - keys.begin()), true});
+							continue;
+						}
+						const auto pending = std::ranges::find(deferred, field);
+						demandBindings.push_back({field, static_cast<size_t>(pending - deferred.begin()), false});
+						if (pending == deferred.end()) { deferred.push_back(field); declared.push_back(field); }
+					}
+				}
+			} catch (const MaterializedByteLimitExceeded &) { return std::nullopt; }
+			const auto makeRow = [&](uint64_t id) {
+				LogicalPlanReadRow row;
+				row.values.emplace(scan.getVariable(), storage::EntityRef{id, false, 0U, 0U, 0U});
+				return row;
+			};
+
+			MaterializedByteReservation sourceBytes(&budget);
+			bool exposed = false;
+			std::optional<bool> completed;
+			try {
+				completed = provider->tryVisitNodeScanBatches(state.shared.bounds.maximum_node_records,
+					std::min({DEFAULT_PROPERTY_BATCH_ROWS, state.shared.bounds.maximum_node_records,
+						state.shared.bounds.maximum_rows}), scan.getLabels(),
+					(demanded.empty() ? std::span<const std::string_view>(keys) : std::span<const std::string_view>(declared)),
+					[&](std::span<const uint64_t> ids, size_t examined,
+							const storage::LogicalGraphNodeScanProvider::NodeScanPropertySource &source) {
+						exposed = true;
+						checkGuardNow(state);
+						if (examined < ids.size() || examined > DEFAULT_PROPERTY_BATCH_ROWS)
+							throw std::runtime_error("certified scalar filter received an invalid scan batch");
+						state.task.stats.nodes_scanned = checkedSizeAdd(state.task.stats.nodes_scanned,
+							examined, "certified scalar filter Node counter overflowed");
+						debug::PerfTrace::addValue("logical_plan.certified_filter.examined", static_cast<int64_t>(examined));
+						const auto process = [&](auto &&recur, std::span<const uint64_t> slice) -> bool {
+							if (slice.empty()) return true;
+							std::optional<SelectionVector> selected;
+							std::pmr::vector<uint64_t> sorted(&memory);
+							struct PreparedRow { LogicalPlanReadRow row; size_t bytes; };
+							std::pmr::vector<PreparedRow> prepared(&memory);
+							MaterializedByteReservation preparedBytes(&budget);
+							bool guardFailed = false;
+							const auto guard = [&] {
+								try { checkGuardNow(state); } catch (...) { guardFailed = true; throw; }
+							};
+							try {
+								const bool alreadyOrdered = std::ranges::is_sorted(slice);
+								if (!alreadyOrdered) {
+									sorted.assign(slice.begin(), slice.end());
+									std::ranges::sort(sorted);
+								}
+								const std::span<const uint64_t> lookup = alreadyOrdered ? slice : std::span<const uint64_t>(sorted);
+								if (lookup.front() == 0U || std::ranges::adjacent_find(lookup) != lookup.end())
+									throw std::runtime_error("certified scalar filter received an invalid Node ID");
+								detail::DirectPropertyColumns columns(snapshot, lookup.size(), keys.size(), budget);
+								const auto read = [&](std::span<const uint64_t> requested,
+										std::span<const std::string_view> fields, detail::DirectPropertyColumns &output) {
+									MaterializedByteReservation scratch(&budget);
+									const auto value = [&](size_t row, size_t column, std::optional<PropertyValue> cell) {
+										output.append(row, column, std::move(cell), guard);
+									};
+									storage::PropertyColumnBatchReadSinks runs;
+									runs.scalars = [&](std::span<const size_t> rows, size_t column, PropertyType type,
+											std::span<const uint64_t> words) { output.appendScalarRun(rows, column, type, words, guard); };
+									runs.texts = [&](std::span<const size_t> rows, size_t column, std::span<const std::string_view> cells) {
+										output.appendTextRun(rows, column, cells, guard);
+									};
+									source(requested, fields, value, runs, [&](size_t bytes) {
+										guard();
+										scratch.set(checkedSizeAdd(scratch.bytes(), bytes, "certified scalar filter source overflowed"));
+									});
+									output.seal();
+								};
+								read(lookup, keys, columns);
+								selected.emplace(lookup.size(), &memory);
+								for (const auto &term : terms) {
+									const detail::ColumnPredicate comparison{term.column, term.comparison, &term.expected};
+									if (columns.tryFilterPrimitive(comparison, *selected, guard)) continue;
+									for (size_t i = 0U; i < lookup.size(); ++i) {
+										guard();
+										if (!selected->includes(i)) continue;
+										const auto cell = columns.cell(term.column, columns.rowId(i));
+										if (!std::visit([&](auto v) { return detail::columnPredicateMatchesBorrowed(v, comparison); }, cell.data))
+											selected->reject(i);
+									}
+								}
+								if (!demandBindings.empty() && selected->selectedCount()) {
+									struct UnsupportedDemandValue {};
+									const auto discard = [&] {
+										std::pmr::vector<PreparedRow>(&memory).swap(prepared);
+										preparedBytes.reset();
+										debug::PerfTrace::addValue("logical_plan.certified_filter.demand_fallback", 1);
+									};
+									try {
+										std::pmr::vector<uint64_t> hits(&memory);
+										hits.reserve(selected->selectedCount());
+										for (size_t i = 0; i < lookup.size(); ++i)
+											if (selected->includes(i)) hits.push_back(lookup[i]);
+										std::optional<detail::DirectPropertyColumns> demandedColumns;
+										if (!deferred.empty()) {
+											demandedColumns.emplace(snapshot, hits.size(), deferred.size(), budget);
+											read(hits, deferred, *demandedColumns);
+										}
+										prepared.reserve(hits.size());
+										for (size_t i = 0; i < slice.size(); ++i) {
+											guard();
+											const auto id = slice[i];
+											const auto ordinal = sorted.empty() ? i :
+												static_cast<size_t>(std::ranges::lower_bound(sorted, id) - sorted.begin());
+											if (!selected->includes(ordinal)) continue;
+											const size_t hit = static_cast<size_t>(std::ranges::lower_bound(hits, id) - hits.begin());
+											auto row = makeRow(id);
+											MaterializedByteReservation rowBytes(&budget);
+											auto &fields = row.property_cache[scan.getVariable()];
+											for (const auto &binding : demandBindings) {
+												if (fields.contains(std::string(binding.key))) continue;
+												const auto &sourceColumns = binding.predicate ? columns : *demandedColumns;
+												const auto cell = sourceColumns.cell(binding.ordinal, sourceColumns.rowId(binding.predicate ? ordinal : hit));
+												MaterializedByteReservation payload(&budget);
+												auto value = std::visit([&](const auto v) -> PropertyValue {
+													using T = std::decay_t<decltype(v)>;
+													if constexpr (std::is_same_v<T, std::monostate>) return PropertyValue();
+													else if constexpr (std::is_same_v<T, std::string_view>) {
+														if (scalarDemandOnly) throw UnsupportedDemandValue{};
+														payload.set(v.size() + 1U);
+														return PropertyValue(std::string(v));
+													} else if constexpr (std::is_same_v<T, const PropertyValue *>) {
+														if (scalarDemandOnly) throw UnsupportedDemandValue{};
+														payload.set(detail::retainedPropertyValueBytes(*v, guard));
+														return detail::copyPropertyValueGuarded(*v, guard);
+													} else return PropertyValue(v);
+												}, cell.data);
+												fields.emplace(std::string(binding.key), std::move(value));
+												payload.reset();
+												rowBytes.set(logicalReadRowBytes(row, state.shared.context));
+											}
+											const size_t bytes = rowBytes.bytes();
+											preparedBytes.absorb(std::move(rowBytes));
+											prepared.push_back({std::move(row), bytes});
+										}
+										debug::PerfTrace::addValue("logical_plan.certified_filter.demand_rows", static_cast<int64_t>(hits.size()));
+									} catch (const UnsupportedDemandValue &) {
+										discard();
+									} catch (const MaterializedByteLimitExceeded &) {
+										if (guardFailed) throw;
+										discard();
+									} catch (const storage::LogicalGraphBufferPressure &) {
+										if (guardFailed) throw;
+										discard();
+									} catch (const detail::ResourceAdmissionDenied &) {
+										if (guardFailed) throw;
+										discard();
+									}
+								}
+							} catch (const MaterializedByteLimitExceeded &) {
+								if (guardFailed) throw;
+								selected.reset();
+							} catch (const storage::LogicalGraphBufferPressure &) {
+								if (guardFailed) throw;
+								selected.reset();
+							}
+							if (!selected) {
+								std::pmr::vector<uint64_t>(&memory).swap(sorted);
+								debug::PerfTrace::addValue("logical_plan.certified_filter.private_retry", 1);
+								if (slice.size() == 1U) return scalarFilter(makeRow(slice.front()));
+								const size_t half = slice.size() / 2U;
+								return recur(recur, slice.first(half)) && recur(recur, slice.subspan(half));
+							}
+							debug::PerfTrace::addValue("logical_plan.certified_filter.typed_rows", static_cast<int64_t>(slice.size()));
+							if (!prepared.empty()) {
+								for (auto &item : prepared) {
+									checkGuard(state);
+									preparedBytes.set(preparedBytes.bytes() - item.bytes);
+									if (!survivor(std::move(item.row))) return false;
+								}
+								return true;
+							}
+							// Column payloads and source scratch have died. Restore original
+							// order and propagate consumer early stop/errors without replay.
+							for (size_t i = 0U; i < slice.size(); ++i) {
+								checkGuard(state);
+								const size_t ordinal = sorted.empty() ? i :
+									static_cast<size_t>(std::ranges::lower_bound(sorted, slice[i]) - sorted.begin());
+								if (selected->includes(ordinal)) {
+									debug::PerfTrace::addValue("logical_plan.certified_filter.survivor_rows", 1);
+									if (!survivor(makeRow(slice[i]))) return false;
+								}
+							}
+							return true;
+						};
+						return process(process, ids);
+					}, [&](size_t bytes) { sourceBytes.set(bytes); });
+			} catch (const MaterializedByteLimitExceeded &) {
+				if (exposed) throw;
+				return std::nullopt;
+			}
+			if (!completed && exposed) throw std::runtime_error("certified scalar filter provider emitted an unsupported prefix");
+			return completed;
+		}
+
 		// Page-local native Node scans do not promise logical-ID order. Batch selected
 		// Property columns therefore sort only the bounded lookup request, then restore
 		// the scan order before exposing rows to the logical runtime.
@@ -166,7 +445,7 @@
                                         std::span<const uint64_t> words) { count.scalars(rows, column, type, words, guard); };
                                     runs.texts = [&](std::span<const size_t> rows, size_t column,
                                         std::span<const std::string_view> values) { count.texts(rows, column, values, guard); };
-                                    (*certifiedSource)(nodeIds, owning, runs, [&](size_t bytes) {
+                                    (*certifiedSource)(nodeIds, keyViews, owning, runs, [&](size_t bytes) {
                                         guard(); scratch.set(checkedSizeAdd(scratch.bytes(), bytes, "streaming count source overflowed"));
                                     });
                                     accepted = count.finish(guard);
@@ -234,7 +513,7 @@
                                     };
                                     if (certifiedSource) {
                                         try {
-                                            (*certifiedSource)(nodeIds, std::ref(owning), runs, std::ref(admitSource));
+                                            (*certifiedSource)(nodeIds, keyViews, std::ref(owning), runs, std::ref(admitSource));
                                         } catch (const storage::LogicalGraphBufferPressure &) {
                                             if (guardFailed) throw;
                                             // Split private batches first. An indivisible large value

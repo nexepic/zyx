@@ -8,9 +8,13 @@ namespace graph::storage {
     class LogicalGraphNodeScanProvider {
     public:
         virtual ~LogicalGraphNodeScanProvider() = default;
+        // The ordinary ROW batch can accept field subsets, but repeating it
+        // does not have the authenticated column-window reuse contract.
+        [[nodiscard]] virtual bool canReuseVerifiedColumnBatches() const { return false; }
         // Sources and their borrows are valid only during the batch visitor.
         // Requested IDs must be a strictly sorted subset of the certified batch.
-        using NodeScanPropertySource = std::function<void(std::span<const uint64_t>,
+        // Requested fields are a subset of the fields declared for the batch.
+        using NodeScanPropertySource = std::function<void(std::span<const uint64_t>, std::span<const std::string_view>,
             const LogicalGraphReadSnapshot::PropertyCellSink &, const PropertyColumnBatchReadSinks &,
             const std::function<void(size_t)> &)>;
         // examined includes candidates rejected by the label predicate.

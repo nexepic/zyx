@@ -642,9 +642,23 @@ TEST_F(ScanReadProofTest, PublicNamedFieldConsumerReadsScalarTextAndColdValuesUn
     const auto result = provider->tryVisitNodeScanBatches(SIZE_MAX, 512, {"Nodes", "Nodes"}, keys,
         [&](auto ids, size_t examined, const auto &source) {
             EXPECT_EQ(ids.size(), 64U); EXPECT_EQ(examined, 64U);
-            source(ids, values, sinks, [](size_t) {});
+            const std::array<std::string_view, 1> undeclared{"undeclared"};
+            EXPECT_THROW(source(ids, undeclared, values, sinks, [](size_t) {}), std::invalid_argument);
+            source(ids, keys, values, sinks, [](size_t) {});
+            const std::array<uint64_t, 1> survivor{ids.front()};
+            const std::array<std::string_view, 1> selected{"number"};
+            size_t delivered = 0;
+            PropertyColumnBatchReadSinks subset{
+                [&](auto rows, size_t column, auto, auto bits) {
+                    EXPECT_EQ(column, 0U); ASSERT_EQ(rows.size(), 1U); ASSERT_EQ(bits.size(), 1U);
+                    EXPECT_EQ(rows[0], 0U); EXPECT_EQ(bits[0], 1U); ++delivered;
+                },
+                [&](auto, size_t, auto) { ADD_FAILURE() << "unexpected text"; }};
+            source(survivor, selected, [&](size_t, size_t, auto) { ADD_FAILURE() << "unexpected owning value"; },
+                subset, [](size_t) {});
+            EXPECT_EQ(delivered, 1U);
             const std::array<uint64_t, 1> foreign{65};
-            EXPECT_THROW(source(foreign, values, sinks, [](size_t) {}), std::invalid_argument);
+            EXPECT_THROW(source(foreign, keys, values, sinks, [](size_t) {}), std::invalid_argument);
             return true;
         }, [](size_t) {});
     ASSERT_TRUE(result.has_value()); EXPECT_TRUE(*result);
