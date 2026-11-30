@@ -271,6 +271,10 @@ namespace graph::storage {
 			}
 
 
+            [[nodiscard]] bool canReuseVerifiedColumnBatches() const override {
+                return scan_root_ && backend_.verifiedScanRoot(snapshot_.metadataSnapshot());
+            }
+
             [[nodiscard]] std::optional<bool> tryVisitNodeScanBatches(size_t maximumRecords,
                 size_t maximumBatchRows, const std::vector<std::string> &labels,
                 std::span<const std::string_view> keys, const NodeScanBatchVisitor &visitor,
@@ -281,6 +285,11 @@ namespace graph::storage {
                     throw std::invalid_argument("native scan batch requires bounded rows, fields and callbacks");
                 for (const auto key : keys) if (key.empty())
                     throw std::invalid_argument("native scan batch has an empty Property key");
+                const auto validateFields = [&](std::span<const std::string_view> requestedFields) {
+                    if (requestedFields.empty() || std::ranges::any_of(requestedFields,
+                            [&](std::string_view field) { return std::ranges::find(keys, field) == keys.end(); }))
+                        throw std::invalid_argument("native scan source has undeclared Property fields");
+                };
                 if (scan_root_ && backend_.verifiedScanRoot(snapshot_.metadataSnapshot())) {
                     constexpr size_t sourceBytes = 128U * 1024U;
                     admitBatch(sourceBytes);
@@ -305,8 +314,10 @@ namespace graph::storage {
                         snapshot_.metadataSnapshot(), workspace, maximumRecords, maximumBatchRows, tokens,
                         [&](std::span<const uint64_t> ids, size_t examined, const ScanBatchReadGrant &grant) {
                             const NodeScanPropertySource source = [&](std::span<const uint64_t> requested,
+                                std::span<const std::string_view> requestedFields,
                                 const PropertyCellSink &values, const PropertyColumnBatchReadSinks &runs,
                                 const std::function<void(size_t)> &admission) {
+                                validateFields(requestedFields);
                                 if (!values || !runs.scalars || !runs.texts || !admission)
                                     throw std::invalid_argument("certified scan requires typed sinks and admission");
                                 size_t charged = sourceBytes;
@@ -316,7 +327,7 @@ namespace graph::storage {
                                 };
                                 grant.read(requested, [&] {
                                     static_cast<void>(tryReadNodePropertyColumnBatchesSortedWithAdmission(
-                                        requested, keys, values, runs, boundedAdmission));
+                                        requested, requestedFields, values, runs, boundedAdmission));
                                 });
                             };
                             debug::PerfTrace::addValue("native_graph.read.stored_membership_scan_batches", 1);
@@ -337,8 +348,10 @@ namespace graph::storage {
                         sortedIds.begin() + selected)
                         throw std::runtime_error("native scan batch contains duplicate Node IDs");
                     const NodeScanPropertySource source = [&](std::span<const uint64_t> requested,
+                                std::span<const std::string_view> requestedFields,
                         const PropertyCellSink &values, const PropertyColumnBatchReadSinks &runs,
                         const std::function<void(size_t)> &admission) {
+                        validateFields(requestedFields);
                         if (!values || !runs.scalars || !runs.texts || !admission)
                             throw std::invalid_argument("native scan source requires typed sinks and admission");
                         uint64_t previous = 0U;
@@ -356,7 +369,7 @@ namespace graph::storage {
                             admission(bytes); charged += bytes;
                         };
                         static_cast<void>(tryReadNodePropertyColumnBatchesSortedWithAdmission(
-                            requested, keys, values, runs, boundedAdmission));
+                            requested, requestedFields, values, runs, boundedAdmission));
                     };
                     debug::PerfTrace::addValue("native_graph.read.certified_scan_batches", 1);
                     keepGoing = visitor(std::span(ids.data(), selected), examined, source);

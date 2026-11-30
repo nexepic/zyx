@@ -434,7 +434,12 @@
 					}
 					utils::AdmissionPmrVector<std::string_view> directKeys(&aggregateIndexMemory);
 					utils::AdmissionPmrVector<size_t> directGroups(&aggregateIndexMemory), directArguments(&aggregateIndexMemory);
-					struct DirectFilterTerm { size_t column; const expressions::LiteralExpression *literal; detail::ColumnPredicateOp operation; };
+					struct DirectFilterTerm {
+						size_t column;
+						const expressions::LiteralExpression *literal;
+						const PropertyValue *parameter;
+						detail::ColumnPredicateOp operation;
+					};
 					utils::AdmissionPmrVector<DirectFilterTerm> directTerms(&aggregateIndexMemory);
 #if ZYX_BUILD_STREAMING_COUNT_PATH
                     utils::AdmissionPmrVector<PropertyValue> countConstants(&aggregateIndexMemory);
@@ -496,7 +501,19 @@
 									if (binary->getOperator() == Op::BOP_AND) return self(self, binary->getLeft()) && self(self, binary->getRight());
 									const auto *ref = directReference(binary->getLeft());
 									const auto *literal = dynamic_cast<const expressions::LiteralExpression *>(binary->getRight());
-									if (!ref || !ref->hasProperty() || !literal) return false;
+									if (!ref || !ref->hasProperty()) return false;
+                                    const PropertyValue *parameterValue = nullptr;
+                                    if (!literal) {
+                                        const auto *parameter = dynamic_cast<const expressions::ParameterExpression *>(binary->getRight());
+                                        if (!parameter || !state.shared.context) return false;
+                                        const auto &parameters = state.shared.context->parameters;
+                                        const auto found = parameters.find(parameter->getParameterName());
+                                        // Preserve lazy missing-parameter errors and nonnumeric/NULL evaluation in the row filter.
+                                        if (found == parameters.end() ||
+                                            (found->second.getType() != PropertyType::INTEGER &&
+                                             found->second.getType() != PropertyType::DOUBLE)) return false;
+                                        parameterValue = &found->second;
+                                    }
 									detail::ColumnPredicateOp operation;
 									switch (binary->getOperator()) {
 										case Op::BOP_EQUAL: operation = detail::ColumnPredicateOp::CPO_EQUAL; break;
@@ -507,7 +524,7 @@
 										case Op::BOP_GREATER_EQUAL: operation = detail::ColumnPredicateOp::CPO_GREATER_EQUAL; break;
 										default: return false;
 									}
-									directTerms.push_back({bind(binary->getLeft()), literal, operation}); return true;
+									directTerms.push_back({bind(binary->getLeft()), literal, parameterValue, operation}); return true;
 								};
 								directEligible = collect(collect, directFilter->getPredicate().get());
 							}
@@ -565,7 +582,7 @@
                                 const size_t textColumn = !directGroups.empty() ? directGroups.front() :
                                     !directTerms.empty() ? directTerms.front().column : rowCountBinding;
                                 for (const auto &term : directTerms)
-                                    batchCountEligible = batchCountEligible && term.column == textColumn && term.literal->isString() &&
+                                    batchCountEligible = batchCountEligible && term.column == textColumn && term.literal && term.literal->isString() &&
                                         term.operation == detail::ColumnPredicateOp::CPO_EQUAL;
                                 if (batchCountEligible && directGroups.empty() && directTerms.empty()) {
                                     size_t accepted = 0U;
@@ -656,14 +673,19 @@
 									for (const auto &term : directTerms) {
 										checkGuard(state); const auto cell = columns.cell(term.column, columns.rowId(ordinal));
 										if (cell.state != detail::ColumnCellState::CCS_VALUE) { passesFilter = false; break; }
-										const auto &literal = *term.literal; PropertyValue scalar;
-										std::optional<std::string_view> text; const PropertyValue *expected = &scalar;
-										if (literal.isString()) { scalar = PropertyValue(std::string{}); text = literal.getStringValue(); }
-										else if (literal.isBoolean()) scalar = PropertyValue(literal.getBooleanValue());
-										else if (literal.isInteger()) scalar = PropertyValue(literal.getIntegerValue());
-										else if (literal.isDouble()) scalar = PropertyValue(literal.getDoubleValue());
-										else if (literal.isPropertyValue()) expected = &literal.getPropertyValue();
-										const detail::ColumnPredicate predicate{term.column, term.operation, expected};
+										PropertyValue scalar;
+                                        std::optional<std::string_view> text;
+                                        const PropertyValue *expected = term.parameter;
+                                        if (term.literal) {
+                                            const auto &literal = *term.literal;
+                                            expected = &scalar;
+                                            if (literal.isString()) { scalar = PropertyValue(std::string{}); text = literal.getStringValue(); }
+                                            else if (literal.isBoolean()) scalar = PropertyValue(literal.getBooleanValue());
+                                            else if (literal.isInteger()) scalar = PropertyValue(literal.getIntegerValue());
+                                            else if (literal.isDouble()) scalar = PropertyValue(literal.getDoubleValue());
+                                            else if (literal.isPropertyValue()) expected = &literal.getPropertyValue();
+                                        }
+                                        const detail::ColumnPredicate predicate{term.column, term.operation, expected};
 										const bool match = std::visit([&](auto value) { return detail::columnPredicateMatchesBorrowed(value, predicate, text); }, cell.data);
 										if (!match) { passesFilter = false; break; }
 									}
@@ -785,7 +807,7 @@
                         bool streamingCountEligible = streamingCountEnabled() && countOnlyAggregate && directKeys.size() <= 1U &&
                             std::ranges::all_of(directArguments, [&](size_t column) { return column == rowCountBinding; }) &&
                             std::ranges::all_of(directTerms, [](const auto &term) {
-                                return term.literal->isInteger() || term.literal->isDouble() || term.literal->isBoolean();
+                                return term.literal && (term.literal->isInteger() || term.literal->isDouble() || term.literal->isBoolean());
                             });
                         if (streamingCountEligible) {
                             try {
@@ -886,7 +908,15 @@
 										!row.values.contains(property->toString())) {
 										const auto binding = row.values.find(property->getVariableName());
 										if (binding != row.values.end()) {
-											if (const auto *node =
+											const auto fields = row.property_cache.find(property->getVariableName());
+											const auto *cached = fields == row.property_cache.end() ? nullptr :
+												[&]() -> const PropertyValue * {
+													const auto key = fields->second.find(property->getPropertyName());
+													return key == fields->second.end() ? nullptr : &key->second;
+												}();
+											if (cached) {
+												presence = !isNull(*cached);
+											} else if (const auto *node =
 														std::get_if<storage::LogicalGraphNode>(&binding->second)) {
 												presence = state.shared.snapshot.nodePropertyIsNonNull(
 														node->node_id, property->getPropertyName());
@@ -962,6 +992,34 @@
 					const std::vector<std::string> completeEntityVariables =
 							selectBatchableCompleteEntityVariables(aggregateCandidates);
 					std::optional<bool> batchedProperties;
+					if (!aggregateColumnReceiver && countOnlyAggregate && directFilter && directFilter->getPredicate() &&
+						canDeferCertifiedFields(state) &&
+						directInput->getType() == logical::LogicalOpType::LOP_NODE_SCAN) {
+						const auto &scan = static_cast<const logical::LogicalNodeScan &>(*directInput);
+						detail::BudgetMemoryResource memory(state.shared.materialized_budget);
+						utils::AdmissionPmrVector<std::string_view> demanded(&memory);
+						bool applicable = true;
+						try {
+							for (const auto &item : aggregations) {
+								if (!item.argument) continue;
+								const auto *ref = dynamic_cast<const expressions::VariableReferenceExpression *>(item.argument.get());
+								if (!ref || ref->getVariableName() != scan.getVariable()) { applicable = false; break; }
+								if (ref->hasProperty()) demanded.push_back(ref->getPropertyName());
+							}
+						} catch (const MaterializedByteLimitExceeded &) {
+							applicable = false;
+						} catch (const detail::ResourceAdmissionDenied &) {
+							applicable = false;
+						}
+						if (applicable && !demanded.empty()) {
+							batchedProperties = tryVisitCertifiedScalarFilter(scan, *directFilter->getPredicate(), state,
+								consumeUnchargedAggregateRow,
+								[&](LogicalPlanReadRow row) {
+									return booleanOrNull(evaluateScalarExpression(*directFilter->getPredicate(), row, state)) != true ||
+										consumeUnchargedAggregateRow(std::move(row));
+								}, demanded, true);
+						}
+					}
 					// COUNT is cardinality-only for selected scalar Properties: it must not
 					// force a potentially large payload into the bounded prefetch batch.
 					// Complete-Entity expressions are different: COUNT(properties(n)) still
