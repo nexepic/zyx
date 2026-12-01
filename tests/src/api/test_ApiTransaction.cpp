@@ -656,3 +656,62 @@ TEST_F(CppApiTest, BoundedImportBatchPublishesNodesEdgesAndIndexesThroughOneGrap
     ASSERT_TRUE(topology.isSuccess()); ASSERT_TRUE(topology.hasNext()); topology.next();
     EXPECT_EQ(std::get<int64_t>(topology.get("rows")), 1000); EXPECT_EQ(std::get<int64_t>(topology.get("weight")), 1000);
 }
+
+TEST_F(CppApiTest, AuthorityWriteSelectionUsesBatchesAndFallsBackAfterStaging) {
+    const auto setup = db->execute("CREATE (:WriteItem {k:10, v:100}), "
+                                  "(:WriteItem {k:20, v:200}), (:WriteItem {k:30, v:300})");
+    ASSERT_TRUE(setup.isSuccess()) << setup.getError();
+
+    using Trace = graph::debug::PerfTrace;
+    struct ScopedTraceValues {
+        bool previous = Trace::areValuesEnabled();
+        ScopedTraceValues() { Trace::setValueCollectionEnabled(true); }
+        ~ScopedTraceValues() {
+            Trace::reset();
+            Trace::setValueCollectionEnabled(previous);
+        }
+    } trace;
+    const std::string batchCounter = "logical_graph.overlay.authority_scan_batches";
+    {
+        auto txn = db->beginTransaction();
+        Trace::reset();
+        const auto update = txn.execute(
+            "MATCH (n:WriteItem) WHERE n.k >= $lo AND n.k < $hi SET n.v = n.v + 10",
+            {{"lo", int64_t{10}}, {"hi", int64_t{30}}});
+        const auto eligible = Trace::snapshotAndReset();
+        ASSERT_TRUE(update.isSuccess()) << update.getError();
+        ASSERT_TRUE(eligible.contains(batchCounter));
+        EXPECT_GT(eligible.at(batchCounter).totalValue, 0);
+        RecordProperty("authority_scan_batches", static_cast<int>(eligible.at(batchCounter).totalValue));
+
+        // The overlay now has staged changes. This predicate must see v=110
+        // from the first write, which is absent from the immutable base.
+        const auto fallback = txn.execute(
+            "MATCH (n:WriteItem) WHERE n.v >= $lo AND n.v < $hi SET n.v = n.v + 5",
+            {{"lo", int64_t{110}}, {"hi", int64_t{111}}});
+        const auto staged = Trace::snapshotAndReset();
+        ASSERT_TRUE(fallback.isSuccess()) << fallback.getError();
+        EXPECT_FALSE(staged.contains(batchCounter));
+        RecordProperty("staged_authority_scan_batches", staged.contains(batchCounter) ?
+            static_cast<int>(staged.at(batchCounter).totalValue) : 0);
+        txn.commit();
+    }
+
+    const auto verifyRows = [&] {
+        auto rows = db->execute("MATCH (n:WriteItem) RETURN n.k AS k, n.v AS v ORDER BY k");
+        ASSERT_TRUE(rows.isSuccess()) << rows.getError();
+        const std::vector<int64_t> expected{115, 210, 300};
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_TRUE(rows.hasNext());
+            rows.next();
+            EXPECT_EQ(rows.get("k"), zyx::Value(static_cast<int64_t>(10 * (i + 1))));
+            EXPECT_EQ(rows.get("v"), zyx::Value(expected[i]));
+        }
+        EXPECT_FALSE(rows.hasNext());
+    };
+    ASSERT_NO_FATAL_FAILURE(verifyRows());
+    db->close();
+    db = std::make_unique<zyx::Database>(dbPath);
+    db->open();
+    verifyRows();
+}
