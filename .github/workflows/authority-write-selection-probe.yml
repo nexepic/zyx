@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
@@ -21,14 +21,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Verify checkout
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = 0ca459e4dcee4a1ebd52092ccf2ee997d98e313e
+          test "$(git show -s --format=%P HEAD)" = 52a8974ed746c42913eedd8ccc3e4cc40453617f
+          test "$(git rev-parse HEAD~2)" = 0ca459e4dcee4a1ebd52092ccf2ee997d98e313e
+          git diff --exit-code HEAD^ HEAD -- . ':(exclude).github/workflows/authority-write-selection-probe.yml'
           git show -s --format='%H %T %P' HEAD
+      - name: Prepare diagnostic evidence
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-evidence"
+          printf 'ZYX_CI_EVIDENCE_DIR=%s\n' "$RUNNER_TEMP/ci-evidence" >> "$GITHUB_ENV"
+          printf 'ZYX_CI_DEADLINE_UNIX=%s\n' "$(( $(date +%s) + 10600 ))" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v7
         with:
           python-version: '3.10'
