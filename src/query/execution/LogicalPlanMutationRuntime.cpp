@@ -266,7 +266,7 @@ namespace graph::query::execution {
 				MutableGraphEntities entities;
 				std::vector<LogicalPlanReadRow> projectionRows;
 				LogicalPlanReadRuntime reader(read_backend_);
-				const LogicalPlanReadRuntimeStats stats = reader.executeWithSnapshot(
+				const LogicalPlanReadRuntimeStats stats = reader.executeMutationSelection(
 						*snapshot, *chain->read_root, bounds,
 						[&](const LogicalPlanReadRow &row) {
 							context.checkGuard();
