@@ -29,14 +29,16 @@ public:
         for (size_t start = 0; start < end;) {
             const size_t n = (std::min)({size_t{3}, batchRows, end - start});
             std::copy_n(state_.ids.begin() + start, n, reused.begin());
-            NodeScanPropertySource source = [&](std::span<const uint64_t> requested,
+            NodeScanPropertySource source = [&](std::span<const uint64_t> requested, std::span<const std::string_view> fields,
                 const PropertyCellSink &sink, const storage::PropertyColumnBatchReadSinks &,
                 const std::function<void(size_t)> &admission) {
                 ++state_.source_calls;
                 for (auto id : requested)
                     if (std::find(reused.begin(), reused.begin() + n, id) == reused.begin() + n)
                         throw std::runtime_error("source requested IDs outside current borrow");
-                readNodePropertyCellsSortedWithAdmission(requested, keys, sink, admission);
+                for (const auto field : fields)
+                    if (std::ranges::find(keys, field) == keys.end()) throw std::invalid_argument("undeclared field");
+                readNodePropertyCellsSortedWithAdmission(requested, fields, sink, admission);
             };
             ++state_.batches;
             const bool more = visitor(std::span(reused).first(n), n, source);

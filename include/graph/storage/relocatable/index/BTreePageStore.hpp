@@ -238,6 +238,12 @@ namespace graph::storage {
 											   bool rebuild_on_frame_exhaustion = false,
 											   bool force_fresh_rebuild = false,
 											   BTreeLeafValueLayout leafValueLayout = BTreeLeafValueLayout::BLVL_U64) const;
+        // Replans an incremental mutation without borrowing a current pool for new logical pages.
+        // Existing replacement and retirement fences remain part of the returned plan.
+        [[nodiscard]] BTreeStructuralMutationPlan
+        planScalarIndexTransactionMutation(const MetadataSnapshotPin &snapshot, uint64_t indexId,
+            std::span<const BTreeScalarIndexOperation> operations, bool rebuildOnFrameExhaustion,
+            bool forceFreshRebuild, BTreeLeafValueLayout leafValueLayout, bool freshAppends) const;
 		// Traverses one current tree under a caller-supplied bound and produces the
 		// typed page-retirement callback required by a compound metadata commit.
 		// It never publishes a root deletion on its own.

@@ -873,6 +873,12 @@
 						ExecutionTaskState &task; const logical::LogicalSort *sort; size_t rows;
 						~RestoreTopK() { task.topk_sort = sort; task.topk_rows = rows; }
 					} restoreTopK{state.task, state.task.topk_sort, state.task.topk_rows};
+					struct RestoreBatchFilter {
+						bool &disabled;
+						bool previous;
+						~RestoreBatchFilter() { disabled = previous; }
+					} restoreBatchFilter{state.task.suppress_certified_filter, state.task.suppress_certified_filter};
+					state.task.suppress_certified_filter = true;
 					const logical::LogicalOperator *candidate = &child;
 					while (candidate->getType() == logical::LogicalOpType::LOP_PROJECT &&
 						!dynamic_cast<const logical::LogicalProject &>(*candidate).isDistinct())

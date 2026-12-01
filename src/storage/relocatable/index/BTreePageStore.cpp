@@ -1225,6 +1225,14 @@ namespace graph::storage {
 																				   std::span<const BTreeScalarIndexOperation> operations,
 																				   bool rebuildOnFrameExhaustion, bool forceFreshRebuild,
 																				   BTreeLeafValueLayout leafValueLayout) const {
+        return planScalarIndexTransactionMutation(snapshot, indexId, operations, rebuildOnFrameExhaustion,
+            forceFreshRebuild, leafValueLayout, false);
+    }
+
+    BTreeStructuralMutationPlan
+    BTreePageStore::planScalarIndexTransactionMutation(const MetadataSnapshotPin &snapshot, uint64_t indexId,
+        std::span<const BTreeScalarIndexOperation> operations, bool rebuildOnFrameExhaustion,
+        bool forceFreshRebuild, BTreeLeafValueLayout leafValueLayout, bool freshAppends) const {
 		if (!snapshot.isValid() || indexId == 0U || operations.empty() ||
 			(leafValueLayout != BTreeLeafValueLayout::BLVL_U64 && leafValueLayout != BTreeLeafValueLayout::BLVL_EMPTY)) {
 			throw FormatException(
@@ -1273,7 +1281,7 @@ namespace graph::storage {
 			}
 		}
 		debug::ScopedPerfTimer timer("native_graph.write.btree.plan.build");
-		return overlay->buildPlan();
+		return overlay->buildPlan(freshAppends);
 	}
 
     BTreeStructuralMutationPlan BTreePageStore::planHybridMapImages(const MetadataSnapshotPin &snapshot,

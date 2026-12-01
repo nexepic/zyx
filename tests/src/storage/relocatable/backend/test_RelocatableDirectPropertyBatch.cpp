@@ -333,11 +333,13 @@ TEST_F(RelocatableStorageBackendTest, CertifiedScanBatchesBoundRowsAndValidateSu
                 EXPECT_EQ(column, 1U); EXPECT_EQ(rows.size(), texts.size()); delivered += rows.size();
             };
             const std::array<uint64_t, 1> foreign{created.back() + 1};
-            EXPECT_THROW(source(foreign, owning, runs, [](size_t) {}), std::invalid_argument);
+            EXPECT_THROW(source(foreign, keys, owning, runs, [](size_t) {}), std::invalid_argument);
             const std::array<uint64_t, 2> duplicate{ids.front(), ids.front()};
-            EXPECT_THROW(source(duplicate, owning, runs, [](size_t) {}), std::invalid_argument);
+            EXPECT_THROW(source(duplicate, keys, owning, runs, [](size_t) {}), std::invalid_argument);
+            const std::array<std::string_view, 1> undeclared{"undeclared"};
+            EXPECT_THROW(source(ids, undeclared, owning, runs, [](size_t) {}), std::invalid_argument);
             EXPECT_EQ(delivered, 0U);
-            source(ids, owning, runs, [&](size_t bytes) { sourceBytes += bytes; });
+            source(ids, keys, owning, runs, [&](size_t bytes) { sourceBytes += bytes; });
             EXPECT_EQ(delivered, ids.size() * keys.size());
             return true;
         }, [](size_t bytes) { EXPECT_EQ(bytes, 8192U); });
