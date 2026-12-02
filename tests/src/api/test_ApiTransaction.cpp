@@ -659,6 +659,7 @@ TEST_F(CppApiTest, BoundedImportBatchPublishesNodesEdgesAndIndexesThroughOneGrap
 
 TEST_F(CppApiTest, AuthorityWriteSelectionUsesBatchesAndFallsBackAfterStaging) {
     const auto setup = db->execute("CREATE (:WriteItem {k:10, v:100}), "
+                                  "(:OtherWriteItem {k:10, v:900}), "
                                   "(:WriteItem {k:20, v:200}), (:WriteItem {k:30, v:300})");
     ASSERT_TRUE(setup.isSuccess()) << setup.getError();
 
@@ -708,6 +709,13 @@ TEST_F(CppApiTest, AuthorityWriteSelectionUsesBatchesAndFallsBackAfterStaging) {
             EXPECT_EQ(rows.get("v"), zyx::Value(expected[i]));
         }
         EXPECT_FALSE(rows.hasNext());
+
+        auto other = db->execute("MATCH (n:OtherWriteItem) RETURN n.v AS v");
+        ASSERT_TRUE(other.isSuccess()) << other.getError();
+        ASSERT_TRUE(other.hasNext());
+        other.next();
+        EXPECT_EQ(other.get("v"), zyx::Value(int64_t{900}));
+        EXPECT_FALSE(other.hasNext());
     };
     ASSERT_NO_FATAL_FAILURE(verifyRows());
     db->close();
