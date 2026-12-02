@@ -205,7 +205,7 @@ namespace graph::query::execution {
 						  const LogicalPlanReadRuntimeBounds &bounds, const FinalRowVisitor &visitor,
 						  const QueryContext *context, const bool allowDeferredEntityRefs = false,
 						  const ExecutionFinalizer *finalizer = nullptr, const bool allowCrossRowEntityBatches = false,
-						  const size_t residentOutputBatchBytes = 0U) {
+						  const size_t residentOutputBatchBytes = 0U, bool mutationSelection = false) {
 			validateBounds(bounds, static_cast<bool>(visitor));
             // Private metadata resolution, cursor storage and scalar binding are
             // QUERY work. Shared cache publication selects CACHE explicitly.
@@ -214,7 +214,7 @@ namespace graph::query::execution {
                 queryAllocation.emplace(std::make_shared<MaterializedByteBudget>(
                     bounds.maximum_materialized_bytes, context->resource_account, std::pmr::new_delete_resource()));
 			ExecutionSharedState shared{snapshot, bounds, context, allowDeferredEntityRefs,
-				allowCrossRowEntityBatches, residentOutputBatchBytes};
+				allowCrossRowEntityBatches, residentOutputBatchBytes, mutationSelection ? &root : nullptr};
 			ExecutionState state{shared, {}};
 			try {
 				// Token/physical binding requires an authenticated reader domain.
@@ -351,6 +351,15 @@ namespace graph::query::execution {
 				},
 				[&visitor](LogicalPlanReadRow &row, ExecutionState &) { return visitor(row); }, true, true, &context);
 	}
+
+    LogicalPlanReadRuntimeStats LogicalPlanReadRuntime::executeMutationSelection(
+            storage::LogicalGraphReadSnapshot &snapshot, const logical::LogicalOperator &root,
+            const LogicalPlanReadRuntimeBounds &bounds, const RowVisitor &visitor, const QueryContext &context) const {
+        return executeWithBatchedOutputMaterialization(bounds,
+            [&](const FinalRowVisitor &emit, const ExecutionFinalizer &finalizer, size_t retained) {
+                return executeOnSnapshot(snapshot, root, bounds, emit, &context, true, &finalizer, false, retained, true);
+            }, [&](LogicalPlanReadRow &row, ExecutionState &) { return visitor(row); }, true, true, &context);
+    }
 
 	LogicalPlanReadRuntimeStats LogicalPlanReadRuntime::executeWithSnapshotAndInputRow(
 			storage::LogicalGraphReadSnapshot &snapshot, const logical::LogicalOperator &root,

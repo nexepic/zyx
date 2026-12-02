@@ -148,6 +148,10 @@ namespace graph::query::execution {
 												  const QueryContext &context) const;
 		// Evaluates a subtree from a supplied logical input row. This is used by
 		// batched write subqueries to re-resolve imports under each fresh snapshot.
+        [[nodiscard]] LogicalPlanReadRuntimeStats executeMutationSelection(
+            storage::LogicalGraphReadSnapshot &snapshot, const logical::LogicalOperator &root,
+            const LogicalPlanReadRuntimeBounds &bounds, const RowVisitor &visitor, const QueryContext &context) const;
+
 		[[nodiscard]] LogicalPlanReadRuntimeStats executeWithSnapshotAndInputRow(
 				storage::LogicalGraphReadSnapshot &snapshot, const logical::LogicalOperator &root,
 				const LogicalPlanReadRuntimeBounds &bounds, const LogicalPlanReadRow &inputRow,

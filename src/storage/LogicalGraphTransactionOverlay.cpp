@@ -1,3 +1,4 @@
+#include "graph/storage/LogicalGraphNodeScan.hpp"
 /**
  * @file LogicalGraphTransactionOverlay.cpp
  * @brief In-memory final-state view for one logical graph transaction.

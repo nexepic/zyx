@@ -345,7 +345,7 @@
 									return acceptFilteredRow(std::move(row), MaterializedByteReservation(&state.shared.materialized_budget));
 								}, state.task.certified_filter_demand && &state.task.certified_filter_demand->filter == &op
 									? state.task.certified_filter_demand->fields : std::span<const std::string_view>{},
-								true); completed.has_value()) return *completed;
+								true, state.shared.mutation_selection == &op); completed.has_value()) return *completed;
 					}
 					if (!hasIndexableScanShape && !forwardsDirectColumns) {
 						const std::vector<const expressions::Expression *> candidates{filter.getPredicate().get()};

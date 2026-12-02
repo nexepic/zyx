@@ -9,12 +9,14 @@
 		[[nodiscard]] std::optional<bool> tryVisitCertifiedScalarFilter(
 				const logical::LogicalNodeScan &scan, const expressions::Expression &predicate,
 				ExecutionState &state, const InternalVisitor &survivor, const InternalVisitor &scalarFilter,
-				std::span<const std::string_view> demanded = {}, bool scalarDemandOnly = false) {
+				std::span<const std::string_view> demanded = {}, bool scalarDemandOnly = false, bool mutationSelection = false) {
 			const size_t admissionHeadroom = (demanded.empty() ? 2U : 4U) * 1024U * 1024U;
 			auto &snapshot = state.shared.snapshot;
 			auto &budget = state.shared.materialized_budget;
-			if (!state.shared.allow_deferred_entity_refs || !state.shared.allow_cross_row_entity_batches ||
-				state.task.suppress_certified_filter || !snapshot.hasImmutableReadIdentity() ||
+			if (!state.shared.allow_deferred_entity_refs ||
+                (!state.shared.allow_cross_row_entity_batches && !mutationSelection) ||
+				state.task.suppress_certified_filter ||
+                (mutationSelection ? snapshot.hasImmutableReadIdentity() : !snapshot.hasImmutableReadIdentity()) ||
 				!snapshot.supportsNodePropertyCellBatches() || budget.availableWithParent() < admissionHeadroom ||
 				scan.getLabels().size() != 1U || !scan.getParameterPropertyPredicates().empty() ||
 				!scan.getPropertyPredicates().empty() || !scan.getRangePredicates().empty() ||

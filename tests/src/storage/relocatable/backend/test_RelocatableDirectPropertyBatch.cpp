@@ -347,6 +347,80 @@ TEST_F(RelocatableStorageBackendTest, CertifiedScanBatchesBoundRowsAndValidateSu
     EXPECT_EQ(count, 513U); EXPECT_EQ(calls, 2U); EXPECT_GT(sourceBytes, 0U);
 }
 
+TEST_F(RelocatableStorageBackendTest, OverlayScanRejectsOversizedBatchBeforeAdmission) {
+    materializeNativeDatabase();
+    auto options = backendOptions(); options.open_mode = OpenMode::OPEN_EXISTING_FILE;
+    RelocatableStorageBackend backend(options); backend.open();
+    auto transaction = backend.beginLogicalGraphTransaction(false);
+    LogicalGraphTransactionOverlay overlay(*transaction);
+    auto snapshot = overlay.openLogicalGraphReadSnapshot();
+    const auto *provider = dynamic_cast<const LogicalGraphNodeScanProvider *>(snapshot.get());
+    ASSERT_NE(provider, nullptr);
+    const std::array<std::string_view, 1> keys{"rank"};
+    size_t admissions = 0, visits = 0;
+    EXPECT_THROW((void)provider->tryVisitNodeScanBatches(1, 513, {}, keys,
+        [&](auto, size_t, const auto &) { ++visits; return true; },
+        [&](size_t) { ++admissions; }), std::invalid_argument);
+    EXPECT_EQ(admissions, 0U);
+    EXPECT_EQ(visits, 0U);
+}
+
+TEST_F(RelocatableStorageBackendTest, OverlayScanSourceRejectsOutOfBatchRequestsAndStopsOnce) {
+    materializeNativeDatabase();
+    auto options = backendOptions(); options.open_mode = OpenMode::OPEN_EXISTING_FILE;
+    RelocatableStorageBackend backend(options); backend.open();
+    const auto ids = backend.createLogicalNodes({
+        {{"OverlayScan"}, {{"rank", PropertyValue(int64_t{17})}, {"other", PropertyValue(int64_t{18})}}},
+        {{"OverlayScan"}, {{"rank", PropertyValue(int64_t{29})}}}});
+    ASSERT_EQ(ids.size(), 2U);
+    auto transaction = backend.beginLogicalGraphTransaction(false);
+    LogicalGraphTransactionOverlay overlay(*transaction);
+    auto snapshot = overlay.openLogicalGraphReadSnapshot();
+    const auto *provider = dynamic_cast<const LogicalGraphNodeScanProvider *>(snapshot.get());
+    ASSERT_NE(provider, nullptr);
+    const std::array<std::string_view, 1> keys{"rank"}, undeclared{"other"};
+    const std::array<uint64_t, 1> nextId{ids[1]};
+    size_t visits = 0;
+    const auto result = provider->tryVisitNodeScanBatches(2, 1, {"OverlayScan"}, keys,
+        [&](std::span<const uint64_t> batch, size_t examined, const auto &source) {
+            ++visits;
+            EXPECT_EQ(examined, 1U);
+            EXPECT_EQ(batch.size(), 1U);
+            if (batch.size() != 1U) return false;
+            EXPECT_EQ(batch.front(), ids[0]);
+
+            size_t admissions = 0;
+            std::vector<std::optional<PropertyValue>> delivered;
+            const LogicalGraphReadSnapshot::PropertyCellSink owning =
+                [&](size_t row, size_t column, std::optional<PropertyValue> value) {
+                    EXPECT_EQ(row, 0U);
+                    EXPECT_EQ(column, 0U);
+                    delivered.push_back(std::move(value));
+                };
+            PropertyColumnBatchReadSinks runs;
+            runs.scalars = [&](auto rows, size_t column, graph::PropertyType type, auto bits) {
+                ASSERT_EQ(type, graph::PropertyType::INTEGER);
+                ASSERT_EQ(rows.size(), bits.size());
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    owning(rows[i], column, PropertyValue(std::bit_cast<int64_t>(bits[i])));
+                }
+            };
+            runs.texts = [](auto, size_t, auto) { ADD_FAILURE() << "Unexpected text delivery"; };
+            const auto admit = [&](size_t) { ++admissions; };
+            EXPECT_THROW(source(nextId, keys, owning, runs, admit), std::invalid_argument);
+            EXPECT_THROW(source(batch, undeclared, owning, runs, admit), std::invalid_argument);
+            EXPECT_EQ(admissions, 0U);
+            EXPECT_TRUE(delivered.empty());
+
+            EXPECT_NO_THROW(source(batch, keys, owning, runs, admit));
+            EXPECT_GT(admissions, 0U);
+            EXPECT_EQ(delivered, (std::vector<std::optional<PropertyValue>>{PropertyValue(int64_t{17})}));
+            return false;
+        }, [](size_t) {});
+    EXPECT_EQ(result, std::optional<bool>{false});
+    EXPECT_EQ(visits, 1U);
+}
+
 TEST_F(RelocatableStorageBackendTest, CertifiedScanAdmissionAndConsumerStopDoNotReplay) {
     static_cast<void>(materializeNativeGraphFixture());
     auto options = backendOptions(); options.open_mode = OpenMode::OPEN_EXISTING_FILE;

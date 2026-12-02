@@ -1,4 +1,4 @@
-	class LogicalGraphTransactionOverlay::Snapshot final : public LogicalGraphReadSnapshot {
+	class LogicalGraphTransactionOverlay::Snapshot final : public LogicalGraphReadSnapshot, public LogicalGraphNodeScanProvider {
 		[[nodiscard]] auto readRevisionCheckpoint() const {
 			const uint64_t revision = overlay_.logical_revision_;
 			return [this, revision] {
@@ -462,6 +462,66 @@
             const auto admit = guardReadAdmission(admission);
             overlay_.baseSnapshot().readNodePropertyCellsWithScalarsSortedWithAdmission(ids, keys, guarded, scalar, admit);
             check();
+        }
+
+        [[nodiscard]] std::optional<bool> tryVisitNodeScanBatches(size_t maximumRecords,
+            size_t maximumBatchRows, const std::vector<std::string> &labels, std::span<const std::string_view> keys,
+            const NodeScanBatchVisitor &visitor, const std::function<void(size_t)> &admitBatch) const override {
+            requireActive();
+            const auto &base = overlay_.baseSnapshot();
+            if (overlay_.logical_revision_ != 0U || !base.hasImmutableReadIdentity() ||
+                !base.supportsNodePropertyCellBatches() || !base.supportsNativeNodeRefScans()) return std::nullopt;
+            constexpr size_t capacity = 512U;
+            if (!maximumRecords || !maximumBatchRows || maximumBatchRows > capacity ||
+                keys.empty() || !visitor || !admitBatch)
+                throw std::invalid_argument("overlay Node scan requires bounded rows, fields and callbacks");
+            const auto check = readRevisionCheckpoint();
+            admitBatch(capacity * sizeof(uint64_t));
+            check();
+            std::array<uint64_t, capacity> ids{};
+            size_t selected = 0U, examined = 0U;
+            bool keepGoing = true;
+            const auto flush = [&] {
+                if (!examined) return keepGoing;
+                const auto batch = std::span<const uint64_t>(ids.data(), selected);
+                const NodeScanPropertySource source = [&](std::span<const uint64_t> requested,
+                    std::span<const std::string_view> fields, const PropertyCellSink &values,
+                    const PropertyColumnBatchReadSinks &runs, const std::function<void(size_t)> &admission) {
+                    check();
+                    if (fields.empty() || std::ranges::any_of(fields, [&](auto field) {
+                            return std::ranges::find(keys, field) == keys.end();
+                        }) || !std::ranges::is_sorted(requested, std::less<>{}) ||
+                        std::ranges::adjacent_find(requested) != requested.end() ||
+                        !std::ranges::includes(batch, requested) || !values || !runs.scalars || !runs.texts || !admission)
+                        throw std::invalid_argument("overlay Node scan source received a foreign row or field");
+                    size_t charged = capacity * sizeof(uint64_t);
+                    const auto bounded = [&](size_t bytes) {
+                        check();
+                        if (bytes > 1024U * 1024U - charged) throw LogicalGraphBufferPressure();
+                        admission(bytes);
+                        charged += bytes;
+                        check();
+                    };
+                    static_cast<void>(base.tryReadNodePropertyColumnBatchesSortedWithAdmission(
+                        requested, fields, values, runs, bounded));
+                    check();
+                };
+                debug::PerfTrace::addValue("logical_graph.overlay.authority_scan_batches", 1);
+                check();
+                keepGoing = visitor(batch, examined, source);
+                check();
+                selected = examined = 0U;
+                return keepGoing;
+            };
+            // This is the ordinary overlay authority enumerator and order, not a
+            // physical membership traversal potentially ordered by page position.
+            visitNodeRefsForLabelPredicate(maximumRecords, labels, [&](const EntityRef &ref, bool matches) {
+                ++examined;
+                if (matches) ids[selected++] = ref.entity_id;
+                return examined != maximumBatchRows || flush();
+            });
+            if (keepGoing) flush();
+            return keepGoing;
         }
 
 		[[nodiscard]] bool supportsNativeNodeRefScans() const override {
