@@ -29,6 +29,7 @@
  **/
 
 #include "graph/query/execution/LogicalPlanReadRuntime.hpp"
+#include "graph/storage/AdmittedNodeLabelRead.hpp"
 #include "ResultPropertyMapAdmission.hpp"
 #include "query/execution/GuardedIdGather.hpp"
 #include "query/execution/BudgetMemoryResource.hpp"
@@ -216,6 +217,21 @@ namespace graph::query::execution {
 			ExecutionSharedState shared{snapshot, bounds, context, allowDeferredEntityRefs,
 				allowCrossRowEntityBatches, residentOutputBatchBytes, mutationSelection ? &root : nullptr};
 			ExecutionState state{shared, {}};
+			// A top-level property projection consumes at most one row per
+			// traversal edge. Only that shape can budget target lookahead
+			// from the number of edges already examined.
+			if (allowCrossRowEntityBatches) {
+				if (const auto *project = dynamic_cast<const logical::LogicalProject *>(&root);
+						project && !project->isDistinct() &&
+						std::ranges::all_of(project->getItems(), [](const auto &item) {
+							const auto *ref = dynamic_cast<const expressions::VariableReferenceExpression *>(item.expression.get());
+							return ref && ref->hasProperty();
+						})) {
+					const auto &input = requireOnlyChild(*project);
+					if (input.getType() == logical::LogicalOpType::LOP_TRAVERSAL)
+						state.task.one_hop_projection_input = &input;
+				}
+			}
 			try {
 				// Token/physical binding requires an authenticated reader domain.
 				// Readers without that capability retain the charged semantic row adapter.

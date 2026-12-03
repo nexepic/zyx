@@ -1163,13 +1163,21 @@ namespace graph::storage {
 	std::vector<bool> PageBackedLogicalGraphReadAdapter::readNodeLabelMatchesSorted(
 			const MetadataSnapshotPin &snapshot, const std::span<const uint64_t> nodeIds,
 			const std::vector<std::string> &labels, NativeReadSession *session) const {
+		return readNodeLabelMatchesSorted(snapshot, nodeIds, labels, session, nullptr);
+	}
+
+	std::vector<bool> PageBackedLogicalGraphReadAdapter::readNodeLabelMatchesSorted(
+			const MetadataSnapshotPin &snapshot, const std::span<const uint64_t> nodeIds,
+			const std::vector<std::string> &labels, NativeReadSession *session,
+			const SelectedPropertyReadAdmission *admission) const {
 		std::optional<NativeReadSession> localSession;
 		NativeReadSession &active = activeSession(snapshot, session, localSession);
 		const std::optional<std::vector<uint64_t>> tokens = resolveNodeLabelTokens(snapshot, labels, active);
+		if (admission) (*admission)(nodeIds.size() * sizeof(uint64_t));
 		if (!tokens.has_value()) {
 			return std::vector<bool>(nodeIds.size(), false);
 		}
-		return pages_.readNodeLabelMatchesSorted(snapshot, nodeIds, *tokens, &active);
+		return pages_.readNodeLabelMatchesSorted(snapshot, nodeIds, *tokens, &active, admission);
 	}
 
 	EntityRef PageBackedLogicalGraphReadAdapter::readNodeRef(const MetadataSnapshotPin &snapshot, const uint64_t nodeId,

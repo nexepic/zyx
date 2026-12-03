@@ -1,3 +1,4 @@
+#include "graph/storage/AdmittedNodeLabelRead.hpp"
 #include "graph/query/QueryGuard.hpp"
 #include "graph/query/QueryContext.hpp"
 #include "CypherParserImpl.hpp"
@@ -1844,4 +1845,70 @@ namespace graph::query::execution {
         EXPECT_TRUE(reclaimedSuccess);
     }
 
+} // namespace graph::query::execution
+
+namespace graph::query::execution {
+namespace {
+	class PressuredLabelSnapshot final : public direct_edge_test::DirectEdgeSnapshot, public storage::AdmittedNodeLabelRead {
+	public:
+		explicit PressuredLabelSnapshot(direct_edge_test::DirectEdgeGraph &graph, size_t requested) :
+			DirectEdgeSnapshot(graph), requested_(requested) {}
+		[[nodiscard]] bool hasImmutableReadIdentity() const noexcept override { return true; }
+		[[nodiscard]] std::vector<bool> readNodeLabelsWithAdmission(
+				std::span<const uint64_t> nodeIds, const std::vector<std::string> &labels,
+				const std::function<void(size_t)> &admission) const override {
+			EXPECT_EQ(nodeIds.size(), 2U);
+			EXPECT_EQ(labels, (std::vector<std::string>{"Person"}));
+			admission(requested_);
+			ADD_FAILURE() << "source admission should reject the requested memory";
+			return {};
+		}
+	private:
+		size_t requested_;
+	};
+
+	class PressuredLabelBackend final : public storage::LogicalGraphReadBackend {
+	public:
+		explicit PressuredLabelBackend(size_t requested) : graph(direct_edge_test::directGraph()), requested_(requested) {
+			graph.enable_adjacency_reference_pages = true;
+		}
+		mutable direct_edge_test::DirectEdgeGraph graph;
+		[[nodiscard]] std::unique_ptr<storage::LogicalGraphReadSnapshot> openLogicalGraphReadSnapshot() const override {
+			return std::make_unique<PressuredLabelSnapshot>(graph, requested_);
+		}
+	private:
+		size_t requested_;
+	};
+} // namespace
+
+TEST(LogicalPlanDirectEdgeRuntimeTest, OneHopLabelProbeRetriesLocalAndParentAdmissionBeforeDelivery) {
+	constexpr size_t MiB = 1024U * 1024U;
+	graph::parser::cypher::CypherParserImpl parser;
+	const auto plan = parser.parseToLogical(
+		"MATCH (:Person {rank:1})-[:KNOWS]->(v:Person) RETURN v.rank AS rank");
+	for (const bool parentIsTighter : {false, true}) {
+		SCOPED_TRACE(parentIsTighter);
+		PressuredLabelBackend backend(12U * MiB);
+		LogicalPlanReadRuntime runtime(backend);
+		auto bounds = direct_edge_test::directBounds();
+		bounds.maximum_materialized_bytes = (parentIsTighter ? 16U : 8U) * MiB;
+		QueryContext context;
+		if (parentIsTighter) {
+			auto process = std::make_shared<detail::ProcessResourceBudget>(detail::ResourceLimits::uniform(8U * MiB));
+			auto database = std::make_shared<detail::DatabaseResourceBudget>(process, detail::ResourceLimits::uniform(8U * MiB));
+			context.resource_account = std::make_shared<detail::ResourceAccount>(database, detail::ResourceClass::RCK_QUERY, 8U * MiB);
+		}
+		{
+			const auto result = runtime.executeToQueryResult(*plan.root, bounds, context);
+			ASSERT_EQ(result.getRows().size(), 1U);
+			EXPECT_EQ(result.getRows().front().at("rank").asPrimitive(), PropertyValue(int64_t{2}));
+		}
+		if (context.resource_account) EXPECT_EQ(context.resource_account->used(), 0U);
+		const std::vector<std::vector<uint64_t>> expected{{2U}, {3U}};
+		EXPECT_EQ(backend.graph.node_label_sorted_ids, expected);
+
+		backend.graph.truncate_node_label_batch = true;
+		EXPECT_THROW(static_cast<void>(runtime.executeToQueryResult(*plan.root, bounds, context)), std::runtime_error);
+	}
+}
 } // namespace graph::query::execution

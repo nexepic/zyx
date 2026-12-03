@@ -55,9 +55,20 @@
 										size_t property_ordinal = 0U;
 									};
 								MaterializedByteReservation pendingReferenceBytes(&state.shared.materialized_budget);
+								// Read ahead only in the materialized-result pipeline, outside LIMIT,
+								// and never for a mutable transaction overlay or a public row visitor.
+								// Batch only the target label predicate; keep property and output work
+								// on the existing ordered paths.
+								const auto *labelReader = state.task.one_hop_projection_input == &traversal &&
+										!state.task.suppress_certified_filter && state.shared.snapshot.hasImmutableReadIdentity() &&
+										edgePredicates.empty() && traversal.getTargetProperties().empty() &&
+										traversal.getTargetLabels().size() == 1U &&
+										state.shared.materialized_budget.availableWithParent() >= 4U * 1024U * 1024U
+										? dynamic_cast<const storage::AdmittedNodeLabelRead *>(&state.shared.snapshot)
+										: nullptr;
 								const size_t requestedBatchCapacity =
 										edgePredicates.empty() && traversal.getTargetProperties().empty()
-												? size_t{1U}
+												? (labelReader ? std::min(size_t{32U}, state.shared.bounds.maximum_adjacency_page_records) : size_t{1U})
 												: std::max<size_t>(
 														  1U, std::min({DEFAULT_PROPERTY_BATCH_ROWS,
 																		state.shared.bounds.maximum_adjacency_page_records,
@@ -290,12 +301,36 @@
 									});
 									MaterializedByteReservation targetLabelsBytes(&state.shared.materialized_budget);
 									std::vector<bool> targetLabelsMatch;
+									bool retryTargetLabels = false;
 									if (!traversal.getTargetLabels().empty()) {
 										targetLabelsBytes.set(packedBooleanBytes(targetIds.size()));
-										targetLabelsMatch = state.shared.snapshot.readNodeLabelMatchesSorted(
-												targetIds, traversal.getTargetLabels());
+										if (labelReader && targetIds.size() > 1U) {
+											struct LabelBatchPressure {};
+											try {
+												targetLabelsMatch = labelReader->readNodeLabelsWithAdmission(
+													targetIds, traversal.getTargetLabels(), [&](size_t bytes) {
+														checkGuardNow(state);
+														if (targetLabelsBytes.wouldExceed(bytes)) throw LabelBatchPressure{};
+														try {
+															targetLabelsBytes.set(bytes);
+														} catch (const detail::ResourceAdmissionDenied &) {
+															throw LabelBatchPressure{};
+														}
+													});
+												debug::PerfTrace::addValue("logical_plan.adjacent_batched_label_owners",
+													static_cast<int64_t>(targetIds.size()));
+											} catch (const LabelBatchPressure &) {
+												// Nothing was delivered. Retry the predicate one target at
+												// a time in traversal order, with the same pin.
+												targetLabelsBytes.reset();
+												retryTargetLabels = true;
+											}
+										} else {
+											targetLabelsMatch = state.shared.snapshot.readNodeLabelMatchesSorted(
+													targetIds, traversal.getTargetLabels());
+										}
 										targetLabelsBytes.set(packedBooleanBytes(targetLabelsMatch.capacity()));
-										if (targetLabelsMatch.size() != targetIds.size()) {
+										if (!retryTargetLabels && targetLabelsMatch.size() != targetIds.size()) {
 											throw std::runtime_error(
 													"logical graph backend changed target label-match cardinality");
 										}
@@ -397,6 +432,13 @@
 										const size_t targetOrdinal = candidate.property_ordinal;
 										if (!targetLabelsMatch.empty() && !targetLabelsMatch[targetOrdinal]) {
 											continue;
+										}
+										if (retryTargetLabels) {
+											const auto match = state.shared.snapshot.readNodeLabelMatchesSorted(
+													std::span(&candidate.target_id, 1U), traversal.getTargetLabels());
+											if (match.size() != 1U)
+												throw std::runtime_error("logical graph backend changed target label-match cardinality");
+											if (!match.front()) continue;
 										}
 										bool targetMatches = true;
 										for (size_t propertyIndex = 0U; propertyIndex < targetPredicates.size();
@@ -501,7 +543,12 @@
 											continue;
 										}
 										pendingReferences.push_back(reference);
-										if (pendingReferences.size() >= batchCapacity && !flushReferences()) {
+										// Rejected edges still count against this conservative
+										// lookahead bound. After reaching it, use scalar delivery.
+										const bool reachedLookaheadEnd = labelReader &&
+												state.task.stats.edges_scanned >= state.shared.bounds.maximum_rows;
+										if ((pendingReferences.size() >= batchCapacity || reachedLookaheadEnd) &&
+												!flushReferences()) {
 											return false;
 										}
 									}

@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "graph/storage/LogicalGraphRead.hpp"
+#include "graph/storage/AdmittedNodeLabelRead.hpp"
 #include "graph/storage/relocatable/adjacency/CoveredAdjacencyCandidate.hpp"
 #include "graph/storage/relocatable/entity/CertifiedScanMembership.hpp"
 #include "graph/utils/OwnedHeapReservation.hpp"
@@ -46,6 +47,7 @@ namespace graph::storage {
 	} // namespace
 
 	class RelocatableLogicalGraphReadSnapshot final : public LogicalGraphVectorSearchSnapshot, public LogicalGraphNodeScanProvider, public LogicalQueryScratchProvider,
+            public AdmittedNodeLabelRead,
 #if defined(ZYX_ENABLE_STORAGE_TEST_HOOKS) || (defined(ZYX_EXPERIMENTAL_BUDGETED_PRESENCE) && ZYX_EXPERIMENTAL_BUDGETED_PRESENCE)
             public LogicalGraphBudgetedNonNullProvider,
 #endif
@@ -248,6 +250,12 @@ namespace graph::storage {
 			[[nodiscard]] std::vector<bool> readNodeLabelMatchesSorted(
 					std::span<const uint64_t> nodeIds, const std::vector<std::string> &labels) const override {
 				return native_reads_.readNodeLabelMatchesSorted(snapshot_.metadataSnapshot(), nodeIds, labels, &read_session_);
+			}
+			[[nodiscard]] std::vector<bool> readNodeLabelsWithAdmission(
+					std::span<const uint64_t> nodeIds, const std::vector<std::string> &labels,
+					const std::function<void(size_t)> &admission) const override {
+				return native_reads_.readNodeLabelMatchesSorted(snapshot_.metadataSnapshot(), nodeIds, labels,
+						&read_session_, &admission);
 			}
 
 			[[nodiscard]] EntityRef readNodeRef(uint64_t nodeId, const EntityReadShape &shape) const override {
