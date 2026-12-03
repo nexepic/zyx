@@ -347,7 +347,7 @@ TEST_F(RelocatableStorageBackendTest, CertifiedScanBatchesBoundRowsAndValidateSu
     EXPECT_EQ(count, 513U); EXPECT_EQ(calls, 2U); EXPECT_GT(sourceBytes, 0U);
 }
 
-TEST_F(RelocatableStorageBackendTest, OverlayScanRejectsOversizedBatchBeforeAdmission) {
+TEST_F(RelocatableStorageBackendTest, OverlayScanValidatesArgumentsBeforeAdmissionAndCompletesEmptyScan) {
     materializeNativeDatabase();
     auto options = backendOptions(); options.open_mode = OpenMode::OPEN_EXISTING_FILE;
     RelocatableStorageBackend backend(options); backend.open();
@@ -358,10 +358,19 @@ TEST_F(RelocatableStorageBackendTest, OverlayScanRejectsOversizedBatchBeforeAdmi
     ASSERT_NE(provider, nullptr);
     const std::array<std::string_view, 1> keys{"rank"};
     size_t admissions = 0, visits = 0;
-    EXPECT_THROW((void)provider->tryVisitNodeScanBatches(1, 513, {}, keys,
-        [&](auto, size_t, const auto &) { ++visits; return true; },
-        [&](size_t) { ++admissions; }), std::invalid_argument);
+    const LogicalGraphNodeScanProvider::NodeScanBatchVisitor visit = [&](auto, size_t, const auto &) { ++visits; return true; };
+    const std::function<void(size_t)> admit = [&](size_t) { ++admissions; };
+    EXPECT_THROW((void)provider->tryVisitNodeScanBatches(0, 1, {}, keys, visit, admit), std::invalid_argument);
+    EXPECT_THROW((void)provider->tryVisitNodeScanBatches(1, 0, {}, keys, visit, admit), std::invalid_argument);
+    EXPECT_THROW((void)provider->tryVisitNodeScanBatches(1, 513, {}, keys, visit, admit), std::invalid_argument);
+    EXPECT_THROW((void)provider->tryVisitNodeScanBatches(1, 1, {}, {}, visit, admit), std::invalid_argument);
+    EXPECT_THROW((void)provider->tryVisitNodeScanBatches(1, 1, {}, keys, {}, admit), std::invalid_argument);
+    EXPECT_THROW((void)provider->tryVisitNodeScanBatches(1, 1, {}, keys, visit, {}), std::invalid_argument);
     EXPECT_EQ(admissions, 0U);
+    EXPECT_EQ(visits, 0U);
+
+    EXPECT_EQ(provider->tryVisitNodeScanBatches(1, 1, {}, keys, visit, admit), std::optional<bool>{true});
+    EXPECT_EQ(admissions, 1U);
     EXPECT_EQ(visits, 0U);
 }
 
@@ -409,6 +418,17 @@ TEST_F(RelocatableStorageBackendTest, OverlayScanSourceRejectsOutOfBatchRequests
             const auto admit = [&](size_t) { ++admissions; };
             EXPECT_THROW(source(nextId, keys, owning, runs, admit), std::invalid_argument);
             EXPECT_THROW(source(batch, undeclared, owning, runs, admit), std::invalid_argument);
+            EXPECT_THROW(source(batch, {}, owning, runs, admit), std::invalid_argument);
+            const std::array<uint64_t, 2> duplicate{batch.front(), batch.front()};
+            EXPECT_THROW(source(duplicate, keys, owning, runs, admit), std::invalid_argument);
+            EXPECT_THROW(source(batch, keys, {}, runs, admit), std::invalid_argument);
+            auto incompleteRuns = runs;
+            incompleteRuns.scalars = {};
+            EXPECT_THROW(source(batch, keys, owning, incompleteRuns, admit), std::invalid_argument);
+            incompleteRuns = runs;
+            incompleteRuns.texts = {};
+            EXPECT_THROW(source(batch, keys, owning, incompleteRuns, admit), std::invalid_argument);
+            EXPECT_THROW(source(batch, keys, owning, runs, {}), std::invalid_argument);
             EXPECT_EQ(admissions, 0U);
             EXPECT_TRUE(delivered.empty());
 
