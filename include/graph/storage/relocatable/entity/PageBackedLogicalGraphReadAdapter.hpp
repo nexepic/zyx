@@ -155,6 +155,10 @@ namespace graph::storage {
 		[[nodiscard]] std::vector<bool> readNodeLabelMatchesSorted(
 				const MetadataSnapshotPin &snapshot, std::span<const uint64_t> nodeIds,
 				const std::vector<std::string> &labels, NativeReadSession *session = nullptr) const;
+		[[nodiscard]] std::vector<bool> readNodeLabelMatchesSorted(
+				const MetadataSnapshotPin &snapshot, std::span<const uint64_t> nodeIds,
+				const std::vector<std::string> &labels, NativeReadSession *session,
+				const SelectedPropertyReadAdmission *admission) const;
 		[[nodiscard]] EntityRef readNodeRef(const MetadataSnapshotPin &snapshot, uint64_t nodeId,
 																	 const EntityReadShape &shape, NativeReadSession *session = nullptr) const;
 		[[nodiscard]] EntityRef readEdgeRef(const MetadataSnapshotPin &snapshot, uint64_t edgeId,
