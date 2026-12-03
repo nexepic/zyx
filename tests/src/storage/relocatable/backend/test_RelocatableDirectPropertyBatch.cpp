@@ -2,6 +2,9 @@
 #include "storage/relocatable/backend/RelocatableStorageBackendTestFixture.hpp"
 #include "query/execution/DirectPropertyColumns.hpp"
 #include "graph/query/api/QueryEngine.hpp"
+#include "graph/query/QueryGuard.hpp"
+#include <chrono>
+#include <future>
 #include "graph/debug/PerfTrace.hpp"
 #include <set>
 
@@ -486,4 +489,62 @@ TEST_F(RelocatableStorageBackendTest, CertifiedScanKeepsLargeValueFallbackBeyond
     ASSERT_EQ(result.rowCount(), 1U);
     EXPECT_EQ(result.getRows().front().at("rows").asPrimitive(), PropertyValue(int64_t{1}));
     EXPECT_EQ(result.getRows().front().at("text").asPrimitive(), PropertyValue(large));
+}
+
+TEST_F(RelocatableStorageBackendTest, OneHopLabelBatchPropagatesCooperativeCancellationFromCaller) {
+    materializeNativeDatabase();
+    auto options = backendOptions();
+    options.open_mode = OpenMode::OPEN_EXISTING_FILE;
+    auto backend = std::make_shared<RelocatableStorageBackend>(options);
+    backend->open();
+    const auto ids = backend->createLogicalNodes({
+        {{"Start"}, {{"id", PropertyValue(int64_t{1})}}},
+        {{"Target"}, {{"value", PropertyValue(int64_t{2})}}},
+        {{"Target"}, {{"value", PropertyValue(int64_t{3})}}},
+    });
+    ASSERT_EQ(ids.size(), 3U);
+    const auto edges = backend->createLogicalEdges({
+        {ids[0], ids[1], "LINK", {}}, {ids[0], ids[2], "LINK", {}}, {ids[0], ids[1], "LINK", {}},
+    });
+    ASSERT_EQ(edges.size(), 3U);
+    graph::query::QueryEngine engine(backend, backend);
+    const std::string query = "MATCH (:Start {id:1})-[:LINK]->(v:Target) RETURN v.value";
+    std::promise<void> firstBatch;
+    std::promise<void> cancellation;
+    auto reachedBatch = firstBatch.get_future();
+    auto requested = cancellation.get_future();
+    auto execution = std::async(std::launch::async, [&] {
+        struct StopAfterBatch {
+            std::promise<void> &reached;
+            bool observed = false;
+        } state{firstBatch};
+        graph::debug::PerfTrace::ScopedObserver observe(&state,
+            [](void *owner, std::string_view key, int64_t, bool duration) noexcept {
+                auto &stop = *static_cast<StopAfterBatch *>(owner);
+                if (!duration && key == "logical_plan.adjacent_batched_label_owners" && !stop.observed) {
+                    stop.observed = true;
+                    stop.reached.set_value();
+                }
+            });
+        graph::query::QueryGuard guard(0, 1, [&]() -> size_t {
+            if (state.observed) {
+                requested.wait();
+                throw std::runtime_error("caller cancelled after the target label batch");
+            }
+            return 0;
+        });
+        graph::query::QueryContext context;
+        context.guard = &guard;
+        return engine.execute(query, context);
+    });
+    const auto reached = reachedBatch.wait_for(std::chrono::seconds(10));
+    cancellation.set_value();
+    ASSERT_EQ(reached, std::future_status::ready);
+    try {
+        static_cast<void>(execution.get());
+        ADD_FAILURE() << "cancelled materialized query returned a result";
+    } catch (const std::runtime_error &error) {
+        EXPECT_STREQ(error.what(), "caller cancelled after the target label batch");
+    }
+    EXPECT_EQ(engine.execute(query).getRows().size(), 3U);
 }

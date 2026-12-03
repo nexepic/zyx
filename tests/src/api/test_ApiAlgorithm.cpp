@@ -429,3 +429,63 @@ TEST_F(CppApiTest, PublicTransactionAlgorithmsReadTheStagedDirectedSnapshotAndRo
 	transaction.rollback();
 	EXPECT_TRUE(db->getShortestPath(nodes.front(), target).empty());
 }
+
+TEST_F(CppApiTest, OneHopProjectionBatchesTargetLabelsAndKeepsSnapshotOrder) {
+	using Trace = graph::debug::PerfTrace;
+	auto seed = db->beginBulkTransaction();
+	const auto a = seed.createNode(std::vector<std::string>{"Anchor", "Target"}, {{"id", int64_t{1}}});
+	const auto b = seed.createNode("Target", {{"score", int64_t{9}}});
+	const auto c = seed.createNode("Target", {{"score", zyx::Value{}}});
+	const auto rejected = seed.createNode("Other", {{"score", int64_t{8}}});
+	ASSERT_EQ(seed.createEdgesColumnar("LINK", {a, a, a, a, a}, {b, a, c, b, rejected},
+									 {{"ordinal", {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{5}}}}).size(), 5U);
+	seed.commit();
+
+	const std::string query =
+			"MATCH (:Anchor {id:$id})-[r:LINK]->(v:Target) RETURN r.ordinal AS ordinal, v.score AS score";
+	const std::unordered_map<std::string, zyx::Value> params{{"id", int64_t{1}}};
+	using Rows = std::vector<std::pair<zyx::Value, zyx::Value>>;
+	const auto read = [&](zyx::Result result) {
+		Rows rows;
+		EXPECT_TRUE(result.isSuccess()) << result.getError();
+		while (result.hasNext()) {
+			result.next();
+			rows.emplace_back(result.get("ordinal"), result.get("score"));
+		}
+		return rows;
+	};
+	struct BatchProbe {
+		int64_t owners = 0;
+		static void observe(void *self, std::string_view key, int64_t count, bool duration) noexcept {
+			if (!duration && key == "logical_plan.adjacent_batched_label_owners")
+				static_cast<BatchProbe *>(self)->owners += count;
+		}
+	};
+	BatchProbe probe;
+	Trace::ScopedObserver observer(&probe, BatchProbe::observe);
+	const Rows expected{{int64_t{1}, int64_t{9}}, {int64_t{2}, {}}, {int64_t{3}, {}}, {int64_t{4}, int64_t{9}}};
+	EXPECT_EQ(read(db->execute(query, params)), expected);
+	EXPECT_EQ(probe.owners, 4);
+	probe.owners = 0;
+	EXPECT_EQ(read(db->execute(query + " LIMIT 1", params)), Rows(expected.begin(), expected.begin() + 1));
+	EXPECT_EQ(probe.owners, 0);
+
+	auto old = db->beginReadOnlyTransaction();
+	auto writer = db->beginTransaction();
+	static_cast<void>(writer.createEdge(a, b, "LINK", {{"ordinal", int64_t{6}}}));
+	auto extended = expected;
+	extended.emplace_back(int64_t{6}, int64_t{9});
+	EXPECT_EQ(read(writer.execute(query, params)), extended);
+	EXPECT_EQ(read(old.execute(query, params)), expected);
+	EXPECT_EQ(probe.owners, 0);
+	writer.rollback();
+	EXPECT_EQ(read(db->execute(query, params)), expected);
+	auto committed = db->beginTransaction();
+	static_cast<void>(committed.createEdge(a, b, "LINK", {{"ordinal", int64_t{6}}}));
+	committed.commit();
+	EXPECT_EQ(read(old.execute(query, params)), expected);
+	old.commit();
+	db->close();
+	db->open();
+	EXPECT_EQ(read(db->execute(query, params)), extended);
+}
