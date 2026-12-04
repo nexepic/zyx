@@ -130,6 +130,9 @@ namespace graph::storage {
 		}
 		SlottedPageReadView view(bytes, pageId, pageGeneration, owner.owner_id, owner.kind, owner.committed_lsn,
 									 slotCount, liveSlotCount, freeStart, freeEnd, liveBytes, reclaimableBytes);
+		// Bounds of the already validated, nonempty live payload intervals.
+		uint32_t lowestOffset = RSS_PAGE_OWNER_MAX_PAYLOAD_BYTES;
+		uint32_t highestEnd = 0U;
 		uint32_t actualLiveSlots = 0U;
 		uint32_t actualLiveBytes = 0U;
 		uint32_t allocatedBytes = 0U;
@@ -156,17 +159,23 @@ namespace graph::storage {
 				throwSlottedPageError(FormatError::FERR_INVALID_HEADER,
 									  "relocatable slotted page view live slot has an invalid payload range");
 			}
-			for (uint16_t otherSlotId = 0U; otherSlotId < slotId; ++otherSlotId) {
-				const Slot other = view.readSlot(otherSlotId);
-				if (!other.isLive() || slot.capacity == 0U || other.capacity == 0U) {
-					continue;
-				}
+			if (slot.capacity != 0U) {
 				const uint32_t slotEnd = static_cast<uint32_t>(slot.offset) + slot.capacity;
-				const uint32_t otherEnd = static_cast<uint32_t>(other.offset) + other.capacity;
-				if (slot.offset < otherEnd && other.offset < slotEnd) {
-					throwSlottedPageError(FormatError::FERR_INVALID_HEADER,
-											  "relocatable slotted page view live slot payload ranges overlap");
+				if (slot.offset < highestEnd && lowestOffset < slotEnd) {
+					for (uint16_t otherSlotId = 0U; otherSlotId < slotId; ++otherSlotId) {
+						const Slot other = view.readSlot(otherSlotId);
+						if (!other.isLive() || other.capacity == 0U) {
+							continue;
+						}
+						const uint32_t otherEnd = static_cast<uint32_t>(other.offset) + other.capacity;
+						if (slot.offset < otherEnd && other.offset < slotEnd) {
+							throwSlottedPageError(FormatError::FERR_INVALID_HEADER,
+													  "relocatable slotted page view live slot payload ranges overlap");
+						}
+					}
 				}
+				lowestOffset = std::min<uint32_t>(lowestOffset, slot.offset);
+				highestEnd = std::max(highestEnd, slotEnd);
 			}
 			++actualLiveSlots;
 			actualLiveBytes += slot.value_bytes;
