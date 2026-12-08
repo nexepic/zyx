@@ -192,3 +192,19 @@ test('Record - property proxy access', withDb(async (db) => {
     assert.strictEqual(rec.foo, 99); // proxy access must equal get()
     assert.strictEqual(rec.get('foo'), rec.foo);
 }));
+
+test('Type - Number uses INTEGER within int64 bounds and FLOAT outside', withDb(async (db) => {
+    const limit = 2 ** 63;
+    for (const [label, type, values] of [
+        ['IntSample', 'INTEGER', [-limit, -limit + 1024, 42, limit - 1024]],
+        ['FloatSample', 'FLOAT', [-limit - 2048, 1.5, limit, limit + 2048]],
+    ]) {
+        await db.execute(`CREATE CONSTRAINT ${label}_type FOR (n:${label}) REQUIRE n.v IS :: ${type}`);
+        for (const v of values) {
+            await db.createNode(label, { v });
+            await db.execute(`CREATE (n:${label} {v: $v})`, { v });
+        }
+        const rows = await db.execute(`MATCH (n:${label}) RETURN n.v AS v ORDER BY n.v`);
+        assert.deepStrictEqual(rows.fetchAll().map(row => row.v), values.flatMap(v => [v, v]));
+    }
+}));
