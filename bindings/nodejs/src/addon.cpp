@@ -479,7 +479,7 @@ JsValue NapiToValue(const Napi::Value &value) {
     }
     if (value.IsNumber()) {
         double num = value.As<Napi::Number>().DoubleValue();
-        if (num == std::floor(num) && num >= static_cast<double>(INT64_MIN) && num <= static_cast<double>(INT64_MAX)) {
+        if (num == std::floor(num) && num >= -0x1p63 && num < 0x1p63) {
             return JsValue(static_cast<int64_t>(num));
         }
         return JsValue(num);
