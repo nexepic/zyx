@@ -596,6 +596,7 @@ void registerImportCommand(CLI::App &parentApp) {
 			}
 		} catch (const std::exception &e) {
 			std::cerr << "Import error: " << e.what() << std::endl;
+			throw CLI::RuntimeError(1);
 		}
 	});
 }

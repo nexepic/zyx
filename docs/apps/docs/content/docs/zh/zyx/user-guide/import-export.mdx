@@ -64,7 +64,7 @@ zyx import \
 节点文件示例：
 
 ```csv
-:name:STRING,:ID,:LABEL,:age:INT
+name:STRING,:ID,:LABEL,age:INT
 "Alice",p1,"Person;Employee",30
 "Bob",p2,"Person",25
 ```
@@ -72,15 +72,17 @@ zyx import \
 关系文件示例：
 
 ```csv
-:START_ID,:END_ID,:TYPE,:since:INT
+:START_ID,:END_ID,:TYPE,since:INT
 p1,p2,KNOWS,2026
 ```
 
 #### JSONL
 
+当前 CLI 的 JSONL 导入器读取节点 ID、标签，以及关系的端点和类型。它会忽略节点和关系的普通属性。需要保留这些值时，请使用 CSV。
+
 ```json
-{"_id": "p1", "_labels": ["Person"], "name": "Alice", "age": 30}
-{"_id": "p2", "_labels": ["Person"], "name": "Bob", "age": 25}
+{"_id": "p1", "_labels": ["Person"]}
+{"_id": "p2", "_labels": ["Person"]}
 ```
 
 ### 导入命令参数
@@ -93,6 +95,8 @@ p1,p2,KNOWS,2026
 | `--format <auto\|csv\|jsonl>` | 文件格式（默认 `auto`） |
 | `--array-delimiter <char>` | 数组分隔符（默认 `;`） |
 | `--skip-bad-entries` | 跳过格式错误的行而非中断 |
+
+未指定 `--skip-bad-entries` 时，导入遇到致命错误会停止并返回非零退出码。此前写入的数据可能已保存在库中，请在重试前核对目标库。
 
 :::tip
 使用 `--skip-bad-entries` 可以在导入时容忍少量格式问题，导入完成后检查日志确认跳过的行数。

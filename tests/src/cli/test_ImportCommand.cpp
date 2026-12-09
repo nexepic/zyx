@@ -419,11 +419,15 @@ TEST_F(ImportCommandTest, RelationshipCsvUnresolvableIdsThrow) {
     CLI::App app;
     registerImportCommand(app);
 
-    // Without --skip-bad-entries, error is caught by the callback's try/catch
     std::string cmd = "zyx import --nodes " + nodeFile.string() +
                       " --rels " + edgeFile.string() +
                       " --db " + dbPath.string();
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    try {
+        app.parse(cmd, true);
+        FAIL() << "Expected unresolved relationship endpoint to fail the import";
+    } catch (const CLI::RuntimeError &error) {
+        EXPECT_NE(app.exit(error), 0);
+    }
 }
 
 // ---------- Relationship CSV: row field count mismatch ----------
@@ -546,12 +550,11 @@ TEST_F(ImportCommandTest, JsonlRelUnresolvableThrow) {
     CLI::App app;
     registerImportCommand(app);
 
-    // Error is caught by callback's try/catch, so no throw at app.parse level
     std::string cmd = "zyx import --nodes " + jsonlNodeFile.string() +
                       " --rels " + jsonlEdgeFile.string() +
                       " --db " + dbPath.string() +
                       " --format jsonl";
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 // ---------- JSONL: empty lines in relationship file ----------
@@ -727,13 +730,12 @@ TEST_F(ImportCommandTest, EmptyCsvNodeFile) {
     CLI::App app;
     registerImportCommand(app);
 
-    // The callback catches the exception internally, so app.parse won't throw
     std::string cmd = "zyx import --nodes " + nodeFile.string() + " --db " + dbPath.string();
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 TEST_F(ImportCommandTest, EmptyCsvRelFile) {
-    // Empty relationship CSV should throw "Empty CSV file" (caught by callback)
+    // Empty relationship CSV should throw "Empty CSV file"
     writeCsv(nodeFile, ":ID,:LABEL\n1,Person\n");
     writeCsv(edgeFile, "");
 
@@ -743,24 +745,24 @@ TEST_F(ImportCommandTest, EmptyCsvRelFile) {
     std::string cmd = "zyx import --nodes " + nodeFile.string() +
                       " --rels " + edgeFile.string() +
                       " --db " + dbPath.string();
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 // ---------- Row field count mismatch without --skip-bad-entries (throw path) ----------
 
 TEST_F(ImportCommandTest, NodeCsvFieldMismatchThrow) {
-    // Row has fewer fields than header, without --skip-bad-entries → throws (caught by callback)
+    // Row has fewer fields than header, without --skip-bad-entries → throws
     writeCsv(nodeFile, ":ID,:LABEL,name,age:INT\n1,Person\n");
 
     CLI::App app;
     registerImportCommand(app);
 
     std::string cmd = "zyx import --nodes " + nodeFile.string() + " --db " + dbPath.string();
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 TEST_F(ImportCommandTest, RelCsvFieldMismatchThrow) {
-    // Relationship row field count mismatch without skip → throws (caught by callback)
+    // Relationship row field count mismatch without skip → throws
     writeCsv(nodeFile, ":ID,:LABEL\n1,Person\n2,Person\n");
     writeCsv(edgeFile, ":START_ID,:END_ID,:TYPE\n1,2\n");
 
@@ -770,7 +772,7 @@ TEST_F(ImportCommandTest, RelCsvFieldMismatchThrow) {
     std::string cmd = "zyx import --nodes " + nodeFile.string() +
                       " --rels " + edgeFile.string() +
                       " --db " + dbPath.string();
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 // ---------- BOOLEAN array: "TRUE" uppercase variant ----------
@@ -1039,8 +1041,6 @@ TEST_F(ImportCommandTest, CsvNodeCreateFailureSkip) {
 // ---------- CSV node creation failure WITHOUT --skip-bad-entries ----------
 
 TEST_F(ImportCommandTest, CsvNodeCreateFailureNoSkip) {
-    // Label with hyphen causes syntax error; without skip flag, error is caught
-    // at the top-level try/catch in the callback which prints to stderr
     writeCsv(nodeFile, ":ID,:LABEL,name:STRING\n1,Person-Employee,Alice\n");
 
     CLI::App app;
@@ -1048,8 +1048,7 @@ TEST_F(ImportCommandTest, CsvNodeCreateFailureNoSkip) {
 
     std::string cmd = "zyx import --nodes " + nodeFile.string() +
                       " --db " + dbPath.string();
-    // The callback catches all exceptions at the top level, so parse itself won't throw
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 // ---------- CSV rel creation failure with --skip-bad-entries ----------
@@ -1086,8 +1085,7 @@ TEST_F(ImportCommandTest, CsvRelCreateFailureNoSkip) {
     std::string cmd = "zyx import --nodes " + nodeFile.string() +
                       " --rels " + edgeFile.string() +
                       " --db " + dbPath.string();
-    // Top-level catch in callback handles the exception
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 // ---------- JSONL node creation failure with --skip-bad-entries ----------
@@ -1120,7 +1118,7 @@ TEST_F(ImportCommandTest, JsonlNodeCreateFailureNoSkip) {
 
     std::string cmd = "zyx import --nodes " + jsonlNodeFile.string() +
                       " --db " + dbPath.string();
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 // ---------- JSONL rel creation failure with --skip-bad-entries ----------
@@ -1158,7 +1156,7 @@ TEST_F(ImportCommandTest, JsonlRelCreateFailureNoSkip) {
     std::string cmd = "zyx import --nodes " + jsonlNodeFile.string() +
                       " --rels " + jsonlEdgeFile.string() +
                       " --db " + dbPath.string();
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 // ---------- JSONL node file open failure ----------
@@ -1172,8 +1170,7 @@ TEST_F(ImportCommandTest, JsonlNodeFileNotFound) {
 
     std::string cmd = "zyx import --nodes " + nonexistent.string() +
                       " --db " + dbPath.string();
-    // Top-level catch handles the "Cannot open JSONL file" error
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 // ---------- CSV rel: startId not found but endId found ----------
@@ -1265,7 +1262,7 @@ TEST_F(ImportCommandTest, JsonlRelFileNotFound) {
     std::string cmd = "zyx import --nodes " + jsonlNodeFile.string() +
                       " --rels " + nonexistentRel.string() +
                       " --db " + dbPath.string();
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 }
 
 // ---------- Additional malformed JSONL and CSV edge cases ----------

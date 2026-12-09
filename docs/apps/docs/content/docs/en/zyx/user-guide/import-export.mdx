@@ -64,7 +64,7 @@ zyx import \
 Node file example:
 
 ```csv
-:name:STRING,:ID,:LABEL,:age:INT
+name:STRING,:ID,:LABEL,age:INT
 "Alice",p1,"Person;Employee",30
 "Bob",p2,"Person",25
 ```
@@ -72,15 +72,17 @@ Node file example:
 Relationship file example:
 
 ```csv
-:START_ID,:END_ID,:TYPE,:since:INT
+:START_ID,:END_ID,:TYPE,since:INT
 p1,p2,KNOWS,2026
 ```
 
 #### JSONL
 
+The current CLI JSONL importer reads node IDs and labels and relationship endpoints and types. It ignores ordinary node and relationship properties. Use CSV when you need those values.
+
 ```json
-{"_id": "p1", "_labels": ["Person"], "name": "Alice", "age": 30}
-{"_id": "p2", "_labels": ["Person"], "name": "Bob", "age": 25}
+{"_id": "p1", "_labels": ["Person"]}
+{"_id": "p2", "_labels": ["Person"]}
 ```
 
 ### Import Command Options
@@ -93,6 +95,8 @@ p1,p2,KNOWS,2026
 | `--format <auto\|csv\|jsonl>` | File format (default: `auto`) |
 | `--array-delimiter <char>` | Array value delimiter (default: `;`) |
 | `--skip-bad-entries` | Skip malformed rows instead of failing |
+
+Without `--skip-bad-entries`, a fatal import error stops the command with a nonzero exit status. Earlier writes may remain in the database. Inspect the destination before retrying.
 
 :::tip
 Use `--skip-bad-entries` to tolerate minor format issues during import. Check the log after import to confirm the number of skipped rows.
