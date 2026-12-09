@@ -1334,6 +1334,53 @@ TEST_F(ImportCommandTest, GroupedEndpointsUseExactNamespaceAndSkipDuplicateBefor
     EXPECT_EQ(edges.getRows()[0].at("dst").asPrimitive().toString(), "Alpha");
 }
 
+TEST_F(ImportCommandTest, AmbiguousGroupedStartIdRejectsFileEvenInSkipMode) {
+    writeCsv(nodeFile, ":ID(People),:LABEL,name\n1,Item,Grouped\n");
+    writeCsv(shortCsvFile, ":ID,:LABEL,name\n1,Item,Plain\n");
+    writeCsv(edgeFile, ":START_ID(People),:END_ID,:TYPE\n1,1,KEPT\n");
+    ASSERT_TRUE(std::filesystem::create_directory(dbPath));
+    for (const bool skip : {false, true}) {
+        for (const bool groupedFirst : {false, true}) {
+            const auto path = dbPath / (std::to_string(skip) + std::to_string(groupedFirst) + ".zyx");
+            const char *headers = groupedFirst ? ":START_ID(People),:START_ID" : ":START_ID,:START_ID(People)";
+            SCOPED_TRACE(path);
+            writeCsv(invalidFile, std::string(headers) + ",:END_ID,:TYPE\n1,1,UNEXPECTED\n");
+            CLI::App app;
+            registerImportCommand(app);
+            const auto file = path.string(), grouped = nodeFile.string(), plain = shortCsvFile.string();
+            const auto valid = edgeFile.string(), invalid = invalidFile.string();
+            const char *args[] = {"zyx", "import", "--db", file.c_str(), "--nodes", grouped.c_str(), plain.c_str(),
+                                  "--rels", valid.c_str(), invalid.c_str(), "--skip-bad-entries"};
+            EXPECT_THROW(app.parse(skip ? 11 : 10, args), CLI::RuntimeError);
+
+            Database db(file, storage::OpenMode::OPEN_EXISTING_FILE);
+            db.open();
+            const auto edges = db.getQueryEngine()->execute(
+                "MATCH (a)-[r]->(b) RETURN a.name AS src, type(r) AS kind, b.name AS dst");
+            ASSERT_EQ(edges.rowCount(), 1U);
+            const auto &row = edges.getRows().front();
+            EXPECT_EQ(row.at("src").asPrimitive().toString(), "Grouped");
+            EXPECT_EQ(row.at("kind").asPrimitive().toString(), "KEPT");
+            EXPECT_EQ(row.at("dst").asPrimitive().toString(), "Plain");
+        }
+    }
+}
+
+TEST_F(ImportCommandTest, StrictGroupedDuplicatePreservesOnlyTheAcceptedPrefix) {
+    writeCsv(nodeFile, ":ID(People),:LABEL,name\n1,Item,First\n1,Item,Duplicate\n2,Item,Later\n");
+    CLI::App app;
+    registerImportCommand(app);
+    const auto file = dbPath.string(), nodes = nodeFile.string();
+    const char *args[] = {"zyx", "import", "--db", file.c_str(), "--nodes", nodes.c_str()};
+    EXPECT_THROW(app.parse(6, args), CLI::RuntimeError);
+
+    Database db(file, storage::OpenMode::OPEN_EXISTING_FILE);
+    db.open();
+    const auto nodesRead = db.getQueryEngine()->execute("MATCH (n) RETURN n.name AS name");
+    ASSERT_EQ(nodesRead.rowCount(), 1U);
+    EXPECT_EQ(nodesRead.getRows().front().at("name").asPrimitive().toString(), "First");
+}
+
 TEST_F(ImportCommandTest, UnqualifiedEndpointCannotResolveGroupedNode) {
     writeCsv(nodeFile, ":ID(People),:LABEL\n1,Item\n");
     writeCsv(edgeFile, ":START_ID(People),:END_ID,:TYPE\n1,1,LINK\n");
