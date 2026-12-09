@@ -8,6 +8,7 @@
 #include "graph/cli/ImportCommand.hpp"
 #include <CLI/CLI.hpp>
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -42,53 +43,50 @@ struct ColumnInfo {
 ColumnInfo parseNeo4jHeader(const std::string &header) {
 	ColumnInfo info;
 
-	if (header == ":ID" || header.find(":ID(") == 0) {
-		info.isId = true;
-		if (header.find(":ID(") == 0 && header.back() == ')') {
-			info.idGroup = header.substr(4, header.size() - 5);
+	const auto colon = header.find(':');
+	if (colon == std::string::npos) {
+		info.name = header;
+		info.typeHint = "STRING";
+		return info;
+	}
+	info.name = header.substr(0, colon);
+	const std::string hint = header.substr(colon + 1);
+	const auto boundary = hint.find_first_of("() \t");
+	std::string keyword = hint.substr(0, boundary);
+	const auto upper = [](unsigned char c) { return static_cast<char>(std::toupper(c)); };
+	std::transform(keyword.begin(), keyword.end(), keyword.begin(), upper);
+	info.isId = keyword == "ID";
+	info.isStartId = keyword == "START_ID";
+	info.isEndId = keyword == "END_ID";
+	if (info.isId || info.isStartId || info.isEndId) {
+		if (boundary != std::string::npos) {
+			if (hint[boundary] != '(' || hint.back() != ')' || hint.size() <= boundary + 2 ||
+				hint.find_first_of("()", boundary + 1) != hint.size() - 1 ||
+				hint.find_first_not_of(" \t", boundary + 1) == hint.size() - 1) {
+				throw std::runtime_error("Invalid CSV ID group in header: " + header);
+			}
+			info.idGroup = hint.substr(boundary + 1, hint.size() - boundary - 2);
 		}
 		return info;
 	}
 	if (header == ":LABEL") { info.isLabel = true; return info; }
-	if (header == ":START_ID" || header.find(":START_ID(") == 0) {
-		info.isStartId = true;
-		if (header.find(":START_ID(") == 0 && header.back() == ')') {
-			info.idGroup = header.substr(10, header.size() - 11);
-		}
-		return info;
-	}
-	if (header == ":END_ID" || header.find(":END_ID(") == 0) {
-		info.isEndId = true;
-		if (header.find(":END_ID(") == 0 && header.back() == ')') {
-			info.idGroup = header.substr(8, header.size() - 9);
-		}
-		return info;
-	}
 	if (header == ":TYPE") { info.isType = true; return info; }
-
-	// Property column: "name" or "name:TYPE"
-	auto colonPos = header.find(':');
-	if (colonPos != std::string::npos) {
-		info.name = header.substr(0, colonPos);
-		info.typeHint = header.substr(colonPos + 1);
-		// Normalize type hint
-		std::transform(info.typeHint.begin(), info.typeHint.end(),
-		               info.typeHint.begin(), ::toupper);
-
-		// Check if it's actually an ID column with name: "personId:ID"
-		if (info.typeHint == "ID" || info.typeHint.substr(0, 3) == "ID(") {
-			info.isId = true;
-			if (info.typeHint.size() > 3 && info.typeHint.back() == ')') {
-				info.idGroup = info.typeHint.substr(3, info.typeHint.size() - 4);
-			}
-			info.typeHint.clear();
-		}
-	} else {
-		info.name = header;
-		info.typeHint = "STRING";
-	}
-
+	info.typeHint = hint;
+	std::transform(info.typeHint.begin(), info.typeHint.end(), info.typeHint.begin(), upper);
 	return info;
+}
+
+// Select the same column as the row parser. Legacy ungrouped files use the last ID column.
+std::string columnGroup(const std::vector<ColumnInfo> &columns, bool ColumnInfo::*role) {
+	const ColumnInfo *selected = nullptr;
+	for (const auto &column : columns) {
+		if (!(column.*role)) continue;
+		if (selected && (!selected->idGroup.empty() || !column.idGroup.empty())) {
+			throw std::runtime_error("Ambiguous CSV header: multiple columns for a grouped ID role");
+		}
+		selected = &column;
+	}
+	return selected ? selected->idGroup : std::string{};
 }
 
 /**
@@ -196,6 +194,8 @@ void importNodesCsv(Database &db, const std::string &filePath,
 		columns.push_back(parseNeo4jHeader(h));
 	}
 
+	const auto group = columnGroup(columns, &ColumnInfo::isId);
+	auto &nodeIds = ctx.idsForGroup(group);
 	auto queryEngine = db.getQueryEngine();
 
 	while (reader.hasNext()) {
@@ -225,6 +225,14 @@ void importNodesCsv(Database &db, const std::string &filePath,
 					properties.emplace_back(col.name, std::move(pv));
 				}
 			}
+		}
+
+		if (!group.empty() && !externalId.empty() && nodeIds.contains(externalId)) {
+			const std::string message = "Duplicate node ID in group " + group + ": " + externalId;
+			if (!skipBadEntries) throw std::runtime_error(message);
+			++ctx.errorsSkipped;
+			std::cerr << "Warning: skipping node: " << message << std::endl;
+			continue;
 		}
 
 		// Build and execute CREATE query
@@ -257,7 +265,7 @@ void importNodesCsv(Database &db, const std::string &filePath,
 					if (idVal.isPrimitive() && idVal.asPrimitive().getType() == PropertyType::INTEGER) {
 						uint64_t internalId = static_cast<uint64_t>(std::get<int64_t>(idVal.asPrimitive().getVariant()));
 						if (!externalId.empty()) {
-							ctx.nodeIdMap[externalId] = internalId;
+							nodeIds[externalId] = internalId;
 						}
 					}
 				}
@@ -292,6 +300,10 @@ void importRelationshipsCsv(Database &db, const std::string &filePath,
 		columns.push_back(parseNeo4jHeader(h));
 	}
 
+	const auto startGroup = columnGroup(columns, &ColumnInfo::isStartId);
+	const auto endGroup = columnGroup(columns, &ColumnInfo::isEndId);
+	const auto &startIds = ctx.idsForGroup(startGroup);
+	const auto &endIds = ctx.idsForGroup(endGroup);
 	auto queryEngine = db.getQueryEngine();
 
 	while (reader.hasNext()) {
@@ -320,16 +332,19 @@ void importRelationshipsCsv(Database &db, const std::string &filePath,
 		}
 
 		// Resolve IDs
-		auto startIt = ctx.nodeIdMap.find(startId);
-		auto endIt = ctx.nodeIdMap.find(endId);
-		if (startIt == ctx.nodeIdMap.end() || endIt == ctx.nodeIdMap.end()) {
+		auto startIt = startIds.find(startId);
+		auto endIt = endIds.find(endId);
+		if (startIt == startIds.end() || endIt == endIds.end()) {
+			const auto qualified = [](const std::string &id, const std::string &group) {
+				return group.empty() ? id : id + " (" + group + ")";
+			};
+			const auto endpoints = qualified(startId, startGroup) + " -> " + qualified(endId, endGroup);
 			if (skipBadEntries) {
 				ctx.errorsSkipped++;
-				std::cerr << "Warning: cannot resolve relationship " << startId << " -> " << endId << std::endl;
+				std::cerr << "Warning: cannot resolve relationship " << endpoints << std::endl;
 				continue;
 			}
-			throw std::runtime_error("Cannot resolve node IDs for relationship: " +
-			                         startId + " -> " + endId);
+			throw std::runtime_error("Cannot resolve node IDs for relationship: " + endpoints);
 		}
 
 		// Build MATCH + CREATE query using internal IDs
@@ -596,6 +611,7 @@ void registerImportCommand(CLI::App &parentApp) {
 			}
 		} catch (const std::exception &e) {
 			std::cerr << "Import error: " << e.what() << std::endl;
+			throw CLI::RuntimeError(1);
 		}
 	});
 }

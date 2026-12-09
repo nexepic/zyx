@@ -64,7 +64,7 @@ zyx import \
 Node file example:
 
 ```csv
-:name:STRING,:ID,:LABEL,:age:INT
+name:STRING,:ID,:LABEL,age:INT
 "Alice",p1,"Person;Employee",30
 "Bob",p2,"Person",25
 ```
@@ -72,15 +72,21 @@ Node file example:
 Relationship file example:
 
 ```csv
-:START_ID,:END_ID,:TYPE,:since:INT
+:START_ID,:END_ID,:TYPE,since:INT
 p1,p2,KNOWS,2026
 ```
 
+A CSV ID is identified by its group and local value. For example, `person:ID(People)` and `:ID(PEOPLE)` can both contain `1`. Use `:START_ID(People),:END_ID(PEOPLE)` to connect them in that direction. Group names are case-sensitive. A named header and an anonymous header follow the same rule. An unqualified endpoint looks only among ungrouped IDs.
+
+A duplicate ID in the same named group stops import before the duplicate node is written. With `--skip-bad-entries`, the first mapping is retained and the duplicate row is skipped. Ungrouped duplicates retain their previous behavior: both nodes are created and subsequent edges use the last mapping. A malformed group header stops import before any rows of that file are processed, including in skip mode. Earlier writes may remain.
+
 #### JSONL
 
+The current CLI JSONL importer reads node IDs and labels and relationship endpoints and types. It ignores ordinary node and relationship properties. Use CSV when you need those values.
+
 ```json
-{"_id": "p1", "_labels": ["Person"], "name": "Alice", "age": 30}
-{"_id": "p2", "_labels": ["Person"], "name": "Bob", "age": 25}
+{"_id": "p1", "_labels": ["Person"]}
+{"_id": "p2", "_labels": ["Person"]}
 ```
 
 ### Import Command Options
@@ -93,6 +99,8 @@ p1,p2,KNOWS,2026
 | `--format <auto\|csv\|jsonl>` | File format (default: `auto`) |
 | `--array-delimiter <char>` | Array value delimiter (default: `;`) |
 | `--skip-bad-entries` | Skip malformed rows instead of failing |
+
+Without `--skip-bad-entries`, a fatal import error stops the command with a nonzero exit status. Earlier writes may remain in the database. Inspect the destination before retrying.
 
 :::tip
 Use `--skip-bad-entries` to tolerate minor format issues during import. Check the log after import to confirm the number of skipped rows.
