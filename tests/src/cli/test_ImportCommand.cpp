@@ -1316,6 +1316,36 @@ TEST_F(ImportCommandTest, CsvLabelEmptySegmentsAreSkipped) {
     EXPECT_EQ(result.getRows()[0].at("c").asPrimitive().toString(), "1");
 }
 
+TEST_F(ImportCommandTest, GroupedEndpointsUseExactNamespaceAndSkipDuplicateBeforeCreate) {
+    writeCsv(nodeFile, "key:Id(People),:LABEL,name\n1,Item,Alpha\n1,Item,Duplicate\n");
+    writeCsv(invalidFile, ":ID(PEOPLE),:LABEL,name\n1,Item,Beta\n");
+    writeCsv(edgeFile, "source:start_id(PEOPLE),:END_ID(People),:TYPE\n1,1,LINK\n");
+    CLI::App app;
+    registerImportCommand(app);
+    app.parse("zyx import --nodes " + nodeFile.string() + " " + invalidFile.string()
+              + " --rels " + edgeFile.string() + " --db " + dbPath.string() + " --skip-bad-entries", true);
+    Database db(dbPath.string(), storage::OpenMode::OPEN_EXISTING_FILE);
+    db.open();
+    auto engine = db.getQueryEngine();
+    EXPECT_EQ(engine->execute("MATCH (:Item) RETURN 1").rowCount(), 2U);
+    const auto edges = engine->execute("MATCH (a)-[:LINK]->(b) RETURN a.name AS src, b.name AS dst");
+    ASSERT_EQ(edges.rowCount(), 1U);
+    EXPECT_EQ(edges.getRows()[0].at("src").asPrimitive().toString(), "Beta");
+    EXPECT_EQ(edges.getRows()[0].at("dst").asPrimitive().toString(), "Alpha");
+}
+
+TEST_F(ImportCommandTest, UnqualifiedEndpointCannotResolveGroupedNode) {
+    writeCsv(nodeFile, ":ID(People),:LABEL\n1,Item\n");
+    writeCsv(edgeFile, ":START_ID(People),:END_ID,:TYPE\n1,1,LINK\n");
+    CLI::App app;
+    registerImportCommand(app);
+    EXPECT_THROW(app.parse("zyx import --nodes " + nodeFile.string() + " --rels " + edgeFile.string()
+                           + " --db " + dbPath.string(), true), CLI::RuntimeError);
+    Database db(dbPath.string(), storage::OpenMode::OPEN_EXISTING_FILE);
+    db.open();
+    EXPECT_EQ(db.getQueryEngine()->execute("MATCH ()-[r:LINK]->() RETURN r").rowCount(), 0U);
+}
+
 TEST_F(ImportCommandTest, CsvNamedIdGroupWithoutClosingParen) {
     writeCsv(nodeFile, "personId:ID(People,:LABEL,name\nP1,Person,Alice\n");
 
@@ -1323,12 +1353,12 @@ TEST_F(ImportCommandTest, CsvNamedIdGroupWithoutClosingParen) {
     registerImportCommand(app);
 
     std::string cmd = "zyx import --nodes " + nodeFile.string() + " --db " + dbPath.string();
-    EXPECT_NO_THROW(app.parse(cmd, true));
+    EXPECT_THROW(app.parse(cmd, true), CLI::RuntimeError);
 
     Database db(dbPath.string(), storage::OpenMode::OPEN_CREATE_OR_OPEN_FILE);
     db.open();
     auto result = db.getQueryEngine()->execute("MATCH (n:Person) RETURN COUNT(n) as c");
-    EXPECT_EQ(result.getRows()[0].at("c").asPrimitive().toString(), "1");
+    EXPECT_EQ(result.getRows()[0].at("c").asPrimitive().toString(), "0");
 }
 
 TEST_F(ImportCommandTest, JsonlRelMissingTypeCreatesSyntaxErrorAndSkips) {

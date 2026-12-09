@@ -33,7 +33,13 @@ void registerImportCommand(CLI::App &parentApp);
  * @brief Context holding ID-to-internal-ID mapping and import statistics.
  */
 struct ImportContext {
-	std::unordered_map<std::string, uint64_t> nodeIdMap; // external ID -> internal node ID
+	using NodeIdMap = std::unordered_map<std::string, uint64_t>;
+	NodeIdMap nodeIdMap; // Unqualified external IDs, shared with JSONL.
+	std::unordered_map<std::string, NodeIdMap> groupedNodeIds;
+
+	NodeIdMap &idsForGroup(const std::string &group) {
+		return group.empty() ? nodeIdMap : groupedNodeIds[group];
+	}
 	uint64_t nodesCreated = 0;
 	uint64_t edgesCreated = 0;
 	uint64_t propertiesSet = 0;

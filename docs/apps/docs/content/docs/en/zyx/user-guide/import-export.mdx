@@ -76,6 +76,10 @@ Relationship file example:
 p1,p2,KNOWS,2026
 ```
 
+A CSV ID is identified by its group and local value. For example, `person:ID(People)` and `:ID(PEOPLE)` can both contain `1`. Use `:START_ID(People),:END_ID(PEOPLE)` to connect them in that direction. Group names are case-sensitive. A named header and an anonymous header follow the same rule. An unqualified endpoint looks only among ungrouped IDs.
+
+A duplicate ID in the same named group stops import before the duplicate node is written. With `--skip-bad-entries`, the first mapping is retained and the duplicate row is skipped. Ungrouped duplicates retain their previous behavior: both nodes are created and subsequent edges use the last mapping. A malformed group header stops import before any rows of that file are processed, including in skip mode. Earlier writes may remain.
+
 #### JSONL
 
 The current CLI JSONL importer reads node IDs and labels and relationship endpoints and types. It ignores ordinary node and relationship properties. Use CSV when you need those values.
