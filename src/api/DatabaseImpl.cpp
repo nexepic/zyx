@@ -1,3 +1,4 @@
+#include "graph/query/execution/ResourceCoordinator.hpp"
 /**
  * @file DatabaseImpl.cpp
  * @author Nexepic
@@ -1223,6 +1224,56 @@ namespace zyx {
 			graph::query::QueryResult internalRes = queryEngine->executePlanWithLogicalTransactionOverlay(
 					std::move(plan), ctx, *impl_->logical_overlay_, *impl_->logical_overlay_,
 					impl_->logical_projection_catalog_.get());
+
+			auto end = std::chrono::high_resolution_clock::now();
+			std::chrono::duration<double, std::milli> elapsed = end - start;
+			internalRes.setDuration(elapsed.count());
+
+			Result res;
+			res.impl_ = std::make_unique<ResultImpl>(std::move(internalRes));
+			return res;
+		} catch (const std::exception &e) {
+			Result res;
+			res.impl_ = std::make_unique<ResultImpl>(graph::query::QueryResult());
+			res.impl_->error_msg = e.what();
+			return res;
+		} catch (...) {
+			Result res;
+			res.impl_ = std::make_unique<ResultImpl>(graph::query::QueryResult());
+			res.impl_->error_msg = "Unknown error";
+			return res;
+		}
+	}
+
+	Result Transaction::executeAnalytical(const std::string &cypher, const std::unordered_map<std::string, Value> &params, const AnalysisReadOptions &options) const {
+		if (!impl_ || !impl_->isActive()) {
+			Result res;
+			res.impl_ = std::make_unique<ResultImpl>(graph::query::QueryResult());
+			res.impl_->error_msg = "Transaction is not active";
+			return res;
+		}
+
+		try {
+			auto start = std::chrono::high_resolution_clock::now();
+
+			if (!impl_->isReadOnly())throw std::invalid_argument("local analysis requires a read-only transaction");
+            if (!options.maxMaterializedBytes) throw std::invalid_argument("query cap must be positive");
+            auto ctx = toQueryContext(params);
+            auto backend = std::dynamic_pointer_cast<graph::storage::LogicalGraphReadBackend>(impl_->dbImpl_->db_.getStorageBackend());
+            if (!backend || !backend->queryResourceDomain())
+                throw std::logic_error("analysis requires a logical read backend with a query resource domain");
+            ctx.resource_account = std::make_shared<graph::query::execution::detail::ResourceAccount>(
+                backend->queryResourceDomain(), graph::query::execution::detail::ResourceClass::RCK_QUERY,
+                options.maxMaterializedBytes);
+            // Propagate read-only mode from internal transaction
+			if (impl_->isReadOnly()) {
+				ctx.execMode = graph::query::ExecMode::EM_READ_ONLY;
+			}
+			auto queryEngine = impl_->dbImpl_->db_.getQueryEngine();
+			auto plan = queryEngine->buildPlan(cypher);
+			graph::query::QueryResult internalRes = queryEngine->executeAnalyticalTransactionOverlay(
+					std::move(plan), ctx, *impl_->logical_overlay_, *impl_->logical_overlay_,
+					impl_->logical_projection_catalog_.get(), options.stop);
 
 			auto end = std::chrono::high_resolution_clock::now();
 			std::chrono::duration<double, std::milli> elapsed = end - start;

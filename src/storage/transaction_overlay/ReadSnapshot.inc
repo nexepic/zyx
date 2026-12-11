@@ -1,4 +1,4 @@
-	class LogicalGraphTransactionOverlay::Snapshot final : public LogicalGraphReadSnapshot, public LogicalGraphNodeScanProvider {
+	class LogicalGraphTransactionOverlay::Snapshot final : public LogicalGraphReadSnapshot, public PinnedEntityBoundsProvider {
 		[[nodiscard]] auto readRevisionCheckpoint() const {
 			const uint64_t revision = overlay_.logical_revision_;
 			return [this, revision] {
@@ -28,7 +28,12 @@
 		}
 
 	public:
-		explicit Snapshot(const LogicalGraphTransactionOverlay &overlay) : overlay_(overlay) {}
+		std::optional<EntityIdCeilings> pinnedEntityBounds() const override {
+            if (!overlay_.transaction_.isReadOnly() || overlay_.logical_revision_ != 0U) return std::nullopt;
+            const auto *base = dynamic_cast<const PinnedEntityBoundsProvider *>(&overlay_.baseSnapshot());
+            return base ? base->pinnedEntityBounds() : std::nullopt;
+        }
+        explicit Snapshot(const LogicalGraphTransactionOverlay &overlay) : overlay_(overlay) {}
 
 		[[nodiscard]] bool supportsShapedPropertyReadAdmission() const override {
 			requireActive();

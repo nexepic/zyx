@@ -1,3 +1,4 @@
+#include "storage/PinnedEntityBounds.hpp"
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 /**
  * @file LogicalGraphTransactionOverlay.cpp

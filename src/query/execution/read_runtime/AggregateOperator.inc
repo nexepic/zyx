@@ -23,7 +23,9 @@
 						direct.has_value()) {
 						return *direct;
 					}
-					const auto &groupExpressions = aggregate.getGroupByExprs();
+					std::optional<TrialJoin> localJoin;
+                    if(auto t=eligible(aggregate,state)){localJoin.emplace(*t,state);state.trial=&*localJoin;}
+                    const auto &groupExpressions = aggregate.getGroupByExprs();
 					const auto &groupAliases = aggregate.getGroupByAliases();
 					const auto &aggregations = aggregate.getAggregations();
 					std::optional<detail::BoundExpressionInputs> boundInputs;
@@ -852,11 +854,12 @@
 									"logical-plan Aggregate input row exceeded its shared byte bound");
 						}
 						checkGuard(state);
-						if (inputRows == state.shared.bounds.maximum_rows) {
+						const size_t weight=localJoin?localJoin->weights.at(nodeBindingId(requireBinding(row,localJoin->outer.getSourceVar()),state)):1;
+                        if (weight > state.shared.bounds.maximum_rows-inputRows) {
 							throw std::runtime_error("logical-plan Aggregate exceeded its input row bound");
 						}
-						++inputRows;
-						MaterializedByteReservation groupValueScratch(&state.shared.materialized_budget);
+						inputRows+=weight;
+                        MaterializedByteReservation groupValueScratch(&state.shared.materialized_budget);
 						size_t groupValueBytes = checkedSizeMul(groupExpressions.size(), sizeof(PropertyValue),
 							"logical-plan Aggregate group value array overflowed");
 						groupValueScratch.set(groupValueBytes);
@@ -890,8 +893,8 @@
 						for (size_t index = 0U; index < aggregations.size(); ++index) {
 							const logical::LogicalAggItem &item = aggregations[index];
 							const size_t beforeBytes = group.accumulators[index]->retainedBytesForAdmission();
-							if (!item.argument) {
-								group.accumulators[index]->updateRow();
+							if (!item.argument) { if(localJoin) static_cast<CountAccumulator &>(*group.accumulators[index]).addRows(weight);
+                                else group.accumulators[index]->updateRow();
 							} else {
 								// A non-distinct COUNT over a direct Entity Property only needs
 								// non-NULL presence. Native snapshots answer from the compact
@@ -1041,7 +1044,8 @@
 																		   ? &chargedAggregateRow
 																		   : nullptr,
 																   aggregateColumnReceiver ? &*aggregateColumnReceiver : nullptr);
-					if (!completed) {
+					if(localJoin){if(std::getenv("ZYX_LOCAL_SET_COUNTS"))std::fprintf(stderr,"first=%zu unique=%zu weighted=%zu\n",localJoin->first,localJoin->order.size(),inputRows);state.trial=nullptr;localJoin.reset();}
+                    if (!completed) {
 						throw std::runtime_error(
 								"logical-plan Aggregate could not prove that its complete input was read");
 					}

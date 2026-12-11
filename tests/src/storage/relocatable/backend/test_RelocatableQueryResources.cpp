@@ -1944,3 +1944,53 @@ TEST_F(RelocatableStorageBackendTest, TransferredScalarResultsKeepNestedValuesAn
     EXPECT_EQ(account->used(), 0U);
     verify(); engine.resetEphemeralState(); backend->close(); EXPECT_EQ(domain->usage().total, 0U);
 }
+
+TEST_F(RelocatableStorageBackendTest, AnalyticalTwoHopPreservesFirstAggregateLimit) {
+	materializeNativeDatabase();
+	auto options = backendOptions();
+	options.open_mode = OpenMode::OPEN_EXISTING_FILE;
+	auto backend = std::make_shared<RelocatableStorageBackend>(options);
+	backend->open();
+	const auto nodes = backend->createLogicalNodes({{{"LateGroup"}, {}}, {{"EarlyGroup"}, {}},
+		{{"Mid"}, {}}, {{"Mid"}, {}}, {{"Dest"}, {{"id", PropertyValue(1)}}},
+		{{"Dest"}, {{"id", PropertyValue(2)}}}});
+	// The fourth path first exceeds the row cap in AAAB. The second path
+	// first exceeds the distinct-group cap in ABAA.
+	for (size_t root = 0; root < 2; ++root) {
+		for (char target : std::string(root == 0 ? "AAAB" : "ABAA")) {
+			(void)backend->createLogicalEdges({{nodes[root], nodes[target == 'A' ? 2 : 3], "FIRST", {}}});
+		}
+	}
+	(void)backend->createLogicalEdges({{nodes[2], nodes[4], "SECOND", {{"seq", PropertyValue(1)}}},
+		{nodes[3], nodes[5], "SECOND", {{"seq", PropertyValue(1)}}}});
+	auto tx = backend->beginLogicalGraphTransaction(true);
+	LogicalGraphTransactionOverlay overlay(*tx);
+	for (const auto label : {std::string("LateGroup"), std::string("EarlyGroup")}) {
+		const std::string cypher = "MATCH (a:" + label + ")-[x:FIRST]->(b:Mid)-[y:SECOND]->(c:Dest) "
+			"WHERE y.seq >= $lo RETURN c.id AS dest, count(*) AS n ORDER BY dest";
+		for (bool analytical : {false, true}) {
+			for (bool tight : {false, true}) {
+				SCOPED_TRACE(label + " analytical=" + std::to_string(analytical) + " tight=" + std::to_string(tight));
+				query::LogicalReadExecutionOptions limits;
+				limits.bounds.maximum_rows = tight ? 3 : 4;
+				limits.bounds.maximum_distinct_rows = tight ? 1 : 2;
+				query::QueryEngine engine(backend, backend, limits);
+				query::QueryContext ctx;
+				ctx.execMode = query::ExecMode::EM_READ_ONLY;
+				ctx.parameters.emplace("lo", PropertyValue(int64_t{0}));
+				auto plan = engine.buildPlan(cypher);
+				try {
+					auto result = analytical
+						? engine.executeAnalyticalTransactionOverlay(std::move(plan), ctx, overlay, overlay, nullptr, {})
+						: engine.executePlanWithLogicalTransactionOverlay(std::move(plan), ctx, overlay, overlay, nullptr);
+					ASSERT_FALSE(tight);
+					ASSERT_EQ(result.rowCount(), 2U);
+				} catch (const std::exception &error) {
+					ASSERT_TRUE(tight) << error.what();
+					EXPECT_STREQ(error.what(), label == "LateGroup" ? "logical-plan Aggregate exceeded its input row bound"
+						: "logical-plan Aggregate exceeded its group bound");
+				}
+			}
+		}
+	}
+}

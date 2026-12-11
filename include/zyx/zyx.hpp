@@ -1,3 +1,4 @@
+#include <stop_token>
 /**
  * @file zyx.hpp
  * @author Nexepic
@@ -223,7 +224,12 @@ namespace zyx {
 	 * @brief Provides ACID transaction semantics.
 	 * Auto-rolls back if destroyed without commit.
 	 */
-	class Transaction {
+	struct AnalysisReadOptions {
+        size_t maxMaterializedBytes;
+        std::stop_token stop{};
+    };
+
+    class Transaction {
 	public:
 		~Transaction();
 
@@ -232,6 +238,7 @@ namespace zyx {
 		Transaction(const Transaction &) = delete;
 		Transaction &operator=(const Transaction &) = delete;
 
+		[[nodiscard]] Result executeAnalytical(const std::string &cypher, const std::unordered_map<std::string, Value> &params, const AnalysisReadOptions &options) const;
 		Result execute(const std::string &cypher) const;
 		Result execute(const std::string &cypher, const std::unordered_map<std::string, Value> &params) const;
 		[[nodiscard]] QueryBuilder query() const;

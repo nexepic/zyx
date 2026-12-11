@@ -179,6 +179,14 @@ namespace graph::storage {
 											utils::OwnedStdVector<TraversalStep> *traversal,
 			utils::OwnedStdVector<BTreePageEntry> *leafEntries, LeafRoute *leafRoute,
 			utils::OwnedStdVector<BTreePageEntry> *decodedRootEntries) const {
+		return descendInitial(snapshot,root,key,leafReadHint,cancellation,traversal,leafEntries,leafRoute,decodedRootEntries,nullptr);
+    }
+    std::optional<BTreePage> BTreeIndex::descendInitial(const MetadataSnapshotPin &snapshot, const BTreePage &root,
+											std::optional<std::span<const std::byte>> key,
+											BufferPoolReadHint leafReadHint, const CancellationCheckpoint *cancellation,
+											utils::OwnedStdVector<TraversalStep> *traversal,
+			utils::OwnedStdVector<BTreePageEntry> *leafEntries, LeafRoute *leafRoute,
+			utils::OwnedStdVector<BTreePageEntry> *decodedRootEntries, InitialKeyWindow *window) const {
 		const BTreePage *page = &root;
 		std::optional<utils::OwnedStdVector<BTreePageEntry>> decodedEntries;
 		if (decodedRootEntries != nullptr) decodedEntries.emplace(std::move(*decodedRootEntries));
@@ -202,7 +210,7 @@ namespace graph::storage {
 					const uint8_t outsideRange =
 							static_cast<uint8_t>(lowerInclusive.has_value() && lessKey(entry.key, *lowerInclusive)) |
 							static_cast<uint8_t>(upperExclusive.has_value() && !lessKey(entry.key, *upperExclusive));
-					if (outsideRange != 0U) {
+					if (outsideRange != 0U || (window && window->outsideParent)) {
 						throwBTreeIndexError(FormatError::FERR_INVALID_HEADER,
 											 "relocatable B+Tree leaf key violates its separator range");
 					}
@@ -243,7 +251,9 @@ namespace graph::storage {
 			}
 			const BufferPoolReadHint childHint = header.level == 1U ? leafReadHint : BufferPoolReadHint::BPRH_NORMAL;
 			utils::OwnedStdVector<BTreePageEntry> childEntries;
-			BTreePage child = pages_.readDecoded(snapshot, childId, childEntries, childHint);
+			bool scoped = window && header.level == 1U;
+            if(scoped){window->parentFirst=lowerInclusive;window->parentEnd=upperExclusive;}
+            BTreePage child = scoped ? pages_.readInitial(snapshot,childId,childEntries,childHint,*window) : pages_.readDecoded(snapshot, childId, childEntries, childHint);
 			validateIndexPage(child, index_id_);
 			if (child.header().level + 1U != header.level) {
 				throwBTreeIndexError(FormatError::FERR_INVALID_HEADER,
@@ -501,6 +511,12 @@ namespace graph::storage {
 			const MetadataSnapshotPin &snapshot, const std::optional<std::span<const std::byte>> lowerBound,
 			const size_t maximumEntries, const BufferPoolReadHint initialLeafReadHint,
 			const bool excludeLowerBound, const CancellationCheckpoint *cancellation) const {
+        return openInitial(snapshot,lowerBound,maximumEntries,initialLeafReadHint,excludeLowerBound,cancellation,nullptr);
+    }
+    BTreeIndex::RangeCursor BTreeIndex::openInitial(
+			const MetadataSnapshotPin &snapshot, const std::optional<std::span<const std::byte>> lowerBound,
+			const size_t maximumEntries, const BufferPoolReadHint initialLeafReadHint,
+			const bool excludeLowerBound, const CancellationCheckpoint *cancellation, InitialKeyWindow *window) const {
         utils::OwnedAllocationScope allocation(utils::OwnedAllocationScope::active() ? utils::OwnedAllocationScope::owner()
             : (snapshot.readContext() ? snapshot.readContext()->memoryOwner() : nullptr));
 		if (!snapshot.isValid() || maximumEntries == 0U) {
@@ -530,8 +546,8 @@ namespace graph::storage {
 			state->exhausted = true;
 			return RangeCursor(std::move(state));
 		}
-		state->leaf.emplace(descendToLeaf(snapshot, std::move(*root), lowerBound, initialLeafReadHint, cancellation,
-														 &state->traversal, &state->entries, nullptr, &rootEntries));
+		auto descended=descendInitial(snapshot,*root,lowerBound,initialLeafReadHint,cancellation,&state->traversal,&state->entries,nullptr,&rootEntries,window);
+        state->leaf.emplace(descended ? std::move(*descended) : std::move(*root));
 		if (lowerBound.has_value()) {
 			state->entry_index = excludeLowerBound
 								 ? static_cast<size_t>(std::upper_bound(

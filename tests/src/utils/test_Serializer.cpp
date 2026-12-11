@@ -99,8 +99,7 @@ namespace graph::utils::test {
 		stream.write("1234", 4);
 
 		// Attempt to read an 8-byte int64_t.
-		// The read operation itself won't throw.
-		(void) Serializer::readPOD<int64_t>(stream);
+		EXPECT_THROW((void) Serializer::readPOD<int64_t>(stream), std::ios_base::failure);
 
 		// Check gcount(). The number of bytes actually read must be less
 		// than what we requested, which is a sign of an incomplete read.

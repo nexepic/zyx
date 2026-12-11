@@ -129,6 +129,48 @@
 					MaterializedByteReservation operandBytes(&state.shared.materialized_budget);
 					operandBytes.set(retainedExpressionValueBytes(actual, state));
 					if (in.hasDynamicList()) {
+						const auto contains = [&](const PropertyValue &candidates, bool borrowed) {
+							size_t examined = 0;
+							bool sawNull = false;
+							for (const PropertyValue &candidate: requireBoundedList(candidates, state, "IN")) {
+								if (borrowed && (++examined % 128U) == 0U) checkGuardNow(state);
+								if (isNull(candidate)) {
+									sawNull = true;
+									continue;
+								}
+								if (actual == candidate) {
+									return PropertyValue(true);
+								}
+							}
+							return sawNull ? PropertyValue() : PropertyValue(false);
+						};
+						const auto &rhs = *in.getListExpression();
+						if (rhs.getExpressionType() == ExpressionType::PARAMETER &&
+							!state.shared.materialized_budget.transfersReservations() &&
+							!detail::guardedProcedureCopyScope()) {
+							const auto &bound = requireScalarParameter(
+								static_cast<const expressions::ParameterExpression &>(rhs), row, state);
+							if (bound.getType() == PropertyType::LIST) {
+								const auto &list = bound.getList();
+								// Scalar-only lists with exact capacity have the same payload upper
+								// bound before and after the standard owning copy.
+								if (list.size() == list.capacity() && list.size() <= state.shared.bounds.maximum_rows) {
+									bool fixed = true;
+									size_t visited = 0;
+									for (const auto &item : list) {
+										if ((visited++ % 128U) == 0U) checkGuardNow(state);
+										const auto &v = item.getVariant();
+										if (!std::holds_alternative<int64_t>(v) && !std::holds_alternative<double>(v) &&
+											!std::holds_alternative<bool>(v) && !isNull(item)) { fixed = false; break; }
+									}
+									if (fixed && retainedExpressionValueBytes(bound, state) <=
+											state.shared.materialized_budget.availableWithParent()) {
+										checkGuardNow(state);
+										return contains(bound, true);
+									}
+								}
+							}
+						}
 						const PropertyValue candidates =
 								scalarValue(evaluateExpression(*in.getListExpression(), row, state));
 						if (isNull(candidates)) {
@@ -137,17 +179,7 @@
 						operandBytes.set(checkedSizeAdd(operandBytes.bytes(),
 														retainedExpressionValueBytes(candidates, state),
 														"logical-plan IN operand storage size overflowed"));
-						bool sawNull = false;
-						for (const PropertyValue &candidate: requireBoundedList(candidates, state, "IN")) {
-							if (isNull(candidate)) {
-								sawNull = true;
-								continue;
-							}
-							if (actual == candidate) {
-								return PropertyValue(true);
-							}
-						}
-						return sawNull ? PropertyValue() : PropertyValue(false);
+						return contains(candidates, false);
 					}
 					bool sawNull = false;
 					for (const PropertyValue &candidate: in.getListValues()) {

@@ -1,3 +1,4 @@
+#include <stop_token>
 /**
  * @file QueryEngine.hpp
  * @author Nexepic
@@ -112,6 +113,17 @@ namespace graph::query {
 														 storage::LogicalGraphReadBackend &readBackend,
 														 storage::LogicalGraphWriteBackend &writeBackend,
 														 gds::LogicalProjectionCatalog *transactionProjectionCatalog = nullptr);
+QueryResult executeAnalyticalTransactionOverlay(QueryPlan plan, const QueryContext &ctx,
+														 storage::LogicalGraphReadBackend &readBackend,
+														 storage::LogicalGraphWriteBackend &writeBackend,
+														 gds::LogicalProjectionCatalog *transactionProjectionCatalog, std::stop_token stop);
+private:
+QueryResult executeTransactionOverlay(QueryPlan plan, const QueryContext &ctx,
+														 storage::LogicalGraphReadBackend &readBackend,
+														 storage::LogicalGraphWriteBackend &writeBackend,
+														 gds::LogicalProjectionCatalog *transactionProjectionCatalog, const std::stop_token *analysis);
+public:
+
 		// A public Transaction may execute only through an engine attached to its
 		// own logical backend. This prevents an overlay from being combined with a
 		// different Database's policy, catalog, or lifecycle state.
