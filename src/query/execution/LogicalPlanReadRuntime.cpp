@@ -1,3 +1,5 @@
+#include "storage/PinnedEntityBounds.hpp"
+#include <system_error>
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 #include <exception>
 #include "graph/utils/AdmissionPmrContainers.hpp"
@@ -144,6 +146,72 @@ namespace graph::query::execution {
 #include "read_runtime/PlanInspectionAndBatching.inc"
 #include "read_runtime/TraversalSupply.inc"
 #include "read_runtime/NodeSupplyAndSorting.inc"
+        struct TrialJoin {
+            const logical::LogicalTraversal &outer;
+            detail::BudgetMemoryResource memory;
+            utils::AdmissionPmrUnorderedMap<uint64_t,size_t> weights;
+            utils::AdmissionPmrVector<uint64_t> order;
+            size_t first=0;
+            TrialJoin(const logical::LogicalTraversal &t, ExecutionState &st):
+                outer(t),memory(st.shared.materialized_budget),weights(&memory),order(&memory){}
+        };
+        const logical::LogicalTraversal *eligible(const logical::LogicalAggregate &a,ExecutionState &s) {
+            if(s.trialAggregate!=&a || a.getGroupByExprs().size()!=1 || a.getAggregations().size()!=1) return nullptr;
+            auto &item=a.getAggregations().front();
+            if(item.argument||item.distinct||aggregateFunctionType(item.functionName)!=AggregateFunctionType::AGG_COUNT) return nullptr;
+            auto f=dynamic_cast<const logical::LogicalFilter*>(&requireOnlyChild(a)); if(!f)return nullptr;
+            auto outer=dynamic_cast<const logical::LogicalTraversal*>(&requireOnlyChild(*f));if(!outer)return nullptr;
+            auto inner=dynamic_cast<const logical::LogicalTraversal*>(&requireOnlyChild(*outer));if(!inner)return nullptr;
+            auto *scan = dynamic_cast<const logical::LogicalNodeScan*>(&requireOnlyChild(*inner));
+            if (!scan || scan->getVariable() != inner->getSourceVar() ||
+                !scan->getRangePredicates().empty() || scan->getCompositeEquality() ||
+                !scan->getPropertyPredicates().empty() || scan->getParameterPropertyPredicates().size() > 1)
+                return nullptr;
+            for (const auto &key : scan->getParameterPropertyPredicates()) {
+                auto binding = s.shared.context->parameters.find(key.parameter_name);
+                if (binding == s.shared.context->parameters.end() ||
+                    binding->second.getType() != PropertyType::STRING) return nullptr;
+            }
+            for (auto hop : {inner, outer}) {
+                if (!hop->getTargetProperties().empty() || !hop->getEdgeProperties().empty() ||
+                    (hop->getDirection() != "in" && hop->getDirection() != "out")) return nullptr;
+            }
+            if(inner->getTargetVar()!=outer->getSourceVar() || inner->getDirection()=="both" || outer->getDirection()=="both")return nullptr;
+            std::array<std::string_view,5> vars{inner->getSourceVar(),inner->getEdgeVar(),inner->getTargetVar(),outer->getEdgeVar(),outer->getTargetVar()};
+            for(size_t i=0;i<vars.size();++i)for(size_t j=0;j<i;++j)if(vars[i].empty()||vars[i]==vars[j])return nullptr;
+            auto group=dynamic_cast<const expressions::VariableReferenceExpression*>(a.getGroupByExprs()[0].get());
+            if(!group||!group->hasProperty()||group->getVariableName()!=outer->getTargetVar())return nullptr;
+            auto expr=dynamic_cast<const expressions::BinaryOpExpression*>(f->getPredicate().get());
+            if(!expr || expr->getOperator()!=expressions::BinaryOperatorType::BOP_GREATER_EQUAL)return nullptr;
+            auto field=dynamic_cast<const expressions::VariableReferenceExpression*>(expr->getLeft());
+            auto prm=dynamic_cast<const expressions::ParameterExpression*>(expr->getRight());
+            if(!field||!field->hasProperty()||!prm||!s.shared.context)return nullptr;
+            if(field->getVariableName()!=outer->getEdgeVar() && field->getVariableName()!=outer->getSourceVar())return nullptr;
+            auto &bindings=s.shared.context->parameters;auto it=bindings.find(prm->getParameterName());
+            if(it==bindings.end()||it->second.getType()!=PropertyType::INTEGER)return nullptr;
+            const auto &bounds = s.shared.bounds;
+            // CountAccumulator returns INT64. A larger row budget would allow
+            // signed COUNT overflow to compete with the row or group bounds.
+            if (bounds.maximum_rows > uint64_t{INT64_MAX}) return nullptr;
+            // The ordinary row check precedes the insertion of a new group.
+            if (bounds.maximum_distinct_rows < bounds.maximum_rows) {
+                const auto *provider = dynamic_cast<const storage::PinnedEntityBoundsProvider *>(&s.shared.snapshot);
+                const auto ids = provider ? provider->pinnedEntityBounds() : std::nullopt;
+                const bool groupsFit = ids && ids->nextNode != 0 &&
+                    ids->nextNode - 1 <= bounds.maximum_distinct_rows;
+                // Each directed path is an ordered pair of real edge IDs.
+                // Count all pairs, including identical IDs; never multiply.
+                const bool rowsFit = ids && ids->nextEdge != 0 &&
+                    (ids->nextEdge == 1 || ids->nextEdge - 1 <= bounds.maximum_rows / (ids->nextEdge - 1));
+                if (!groupsFit && !rowsFit) {
+                    if (std::getenv("ZYX_LOCAL_SET_COUNTS")) std::fprintf(stderr, "gate=fallback competing limits\n");
+                    return nullptr;
+                }
+            }
+            if (std::getenv("ZYX_LOCAL_SET_COUNTS")) std::fprintf(stderr, "gate=analysis\n");
+            return outer;
+        }
+
 		[[nodiscard]] bool visitOperator(const logical::LogicalOperator &op, ExecutionState &state,
 										 const InternalVisitor &visitor, const ChargedRowVisitor *chargedReceiver,
 										 const NodeColumnReceiver *columnReceiver) {
@@ -152,7 +220,18 @@ namespace graph::query::execution {
 				state.shared.bound_program->validateSnapshot(state.shared.snapshot);
 				(void) state.shared.bound_program->view(state.shared.bound_program->id(op));
 			}
-			switch (op.getType()) {
+			if (!state.rootSeen) {
+                state.rootSeen=true;
+                if (state.analysis && state.shared.context && state.shared.context->execMode==graph::query::ExecMode::EM_READ_ONLY) {
+                    if(auto sort=dynamic_cast<const logical::LogicalSort*>(&op); sort && sort->getSortItems().size()==1){
+                        auto agg=dynamic_cast<const logical::LogicalAggregate*>(&requireOnlyChild(*sort));
+                        auto key=dynamic_cast<const expressions::VariableReferenceExpression*>(sort->getSortItems().front().expression.get());
+                        if (agg && key && !key->hasProperty() && agg->getGroupByAliases().size()==1 && agg->getGroupByAliases()[0]==key->getVariableName())
+                            state.trialAggregate=agg;
+                    }
+                }
+            }
+            switch (op.getType()) {
 #include "read_runtime/ScanFilterProjectOperators.inc"
 #include "read_runtime/AggregateOperator.inc"
 #include "read_runtime/JoinAndSubqueryOperators.inc"
@@ -206,7 +285,7 @@ namespace graph::query::execution {
 						  const LogicalPlanReadRuntimeBounds &bounds, const FinalRowVisitor &visitor,
 						  const QueryContext *context, const bool allowDeferredEntityRefs = false,
 						  const ExecutionFinalizer *finalizer = nullptr, const bool allowCrossRowEntityBatches = false,
-						  const size_t residentOutputBatchBytes = 0U, bool mutationSelection = false) {
+						  const size_t residentOutputBatchBytes = 0U, bool mutationSelection = false, const std::stop_token *analysis = nullptr) {
 			validateBounds(bounds, static_cast<bool>(visitor));
             // Private metadata resolution, cursor storage and scalar binding are
             // QUERY work. Shared cache publication selects CACHE explicitly.
@@ -217,6 +296,7 @@ namespace graph::query::execution {
 			ExecutionSharedState shared{snapshot, bounds, context, allowDeferredEntityRefs,
 				allowCrossRowEntityBatches, residentOutputBatchBytes, mutationSelection ? &root : nullptr};
 			ExecutionState state{shared, {}};
+            state.analysis = analysis;
 			// A top-level property projection consumes at most one row per
 			// traversal edge. Only that shape can budget target lookahead
 			// from the number of edges already examined.
@@ -264,7 +344,7 @@ namespace graph::query::execution {
 						const LogicalPlanReadRuntimeBounds &bounds, const FinalRowVisitor &visitor,
 						const QueryContext *context, const bool allowDeferredEntityRefs = false,
 						const ExecutionFinalizer *finalizer = nullptr, const bool allowCrossRowEntityBatches = false,
-						const size_t residentOutputBatchBytes = 0U) {
+						const size_t residentOutputBatchBytes = 0U, const std::stop_token *analysis = nullptr) {
             std::optional<utils::OwnedAllocationScope> queryAllocation;
             if (context && context->resource_account)
                 queryAllocation.emplace(std::make_shared<MaterializedByteBudget>(
@@ -274,7 +354,7 @@ namespace graph::query::execution {
 				throw std::runtime_error("logical graph backend returned no read snapshot");
 			}
 			return executeOnSnapshot(*snapshot, root, bounds, visitor, context, allowDeferredEntityRefs, finalizer,
-									 allowCrossRowEntityBatches, residentOutputBatchBytes);
+									 allowCrossRowEntityBatches, residentOutputBatchBytes, false, analysis);
 		}
 
 	} // namespace
@@ -726,7 +806,13 @@ namespace graph::query::execution {
 
 	QueryResult LogicalPlanReadRuntime::executeToQueryResult(const logical::LogicalOperator &root,
 															 const LogicalPlanReadRuntimeBounds &bounds,
-															 const QueryContext &context) const {
+															 const QueryContext &context) const { return executeResult(root, bounds, context, nullptr); }
+    QueryResult LogicalPlanReadRuntime::executeAnalyticalResult(const logical::LogicalOperator &root,
+															 const LogicalPlanReadRuntimeBounds &bounds,
+															 const QueryContext &context, std::stop_token stop) const { return executeResult(root, bounds, context, &stop); }
+    QueryResult LogicalPlanReadRuntime::executeResult(const logical::LogicalOperator &root,
+															 const LogicalPlanReadRuntimeBounds &bounds,
+															 const QueryContext &context, const std::stop_token *analysis) const {
 		std::optional<detail::ResourceLease> columnParentCharge;
         // Debug MSVC vectors allocate empty proxies in the result constructor.
         // Admit these before construction; the populated result's detached
@@ -761,7 +847,7 @@ namespace graph::query::execution {
 						}
 					};
 					return executeInternal(backend_, root, executionBounds, finalVisitor, &context, true, &retainOutput,
-										   true, residentOutputBatchBytes);
+										   true, residentOutputBatchBytes, analysis);
 				},
 				[&result, &columns](LogicalPlanReadRow &row, ExecutionState &state, MaterializedByteReservation &sourceReservation) {
 					appendLogicalResultRow(result, row, columns, state, sourceReservation);

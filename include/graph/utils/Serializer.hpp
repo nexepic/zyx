@@ -42,7 +42,7 @@ namespace graph::utils {
 		static T readPOD(std::istream &is) {
 			static_assert(std::is_trivial_v<T>, "readPOD can only be used with POD types.");
 			T pod;
-			is.read(reinterpret_cast<char *>(&pod), sizeof(T));
+			readBuffer(is, reinterpret_cast<char *>(&pod), sizeof(T));
 			return pod;
 		}
 
@@ -51,7 +51,9 @@ namespace graph::utils {
 		}
 
 		static void readBuffer(std::istream &is, char *buffer, size_t size) {
-			is.read(buffer, static_cast<std::streamsize>(size));
+			if (!is.read(buffer, static_cast<std::streamsize>(size))) {
+				throw std::ios_base::failure("Incomplete serializer read");
+			}
 		}
 
 		// --- Generic Serialize/Deserialize ---
@@ -81,7 +83,7 @@ namespace graph::utils {
 	inline std::string Serializer::deserialize<std::string>(std::istream &is) {
 		const auto size = readPOD<uint32_t>(is);
 		std::string str(size, '\0');
-		is.read(&str[0], size);
+		readBuffer(is, str.data(), size);
 		return str;
 	}
 

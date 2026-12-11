@@ -135,7 +135,13 @@ namespace graph::storage {
 			std::optional<utils::OwnedStdVector<std::byte>> upper_exclusive;
 		};
 
-		[[nodiscard]] std::optional<BTreePage> resolveRoot(const MetadataSnapshotPin &snapshot,
+		friend class GlobalAdjacencyIndex;
+        [[nodiscard]] RangeCursor openInitial(
+				const MetadataSnapshotPin &snapshot, std::optional<std::span<const std::byte>> lowerBound,
+				size_t maximumEntries,
+				BufferPoolReadHint initialLeafReadHint,
+				bool excludeLowerBound, const CancellationCheckpoint *cancellation, InitialKeyWindow *window) const;
+        [[nodiscard]] std::optional<BTreePage> resolveRoot(const MetadataSnapshotPin &snapshot,
 			utils::OwnedStdVector<BTreePageEntry> *decodedEntries = nullptr) const;
 		[[nodiscard]] BTreePage descendToLeaf(const MetadataSnapshotPin &snapshot, BTreePage page,
 											  std::optional<std::span<const std::byte>> key,
@@ -152,6 +158,12 @@ namespace graph::storage {
 				const CancellationCheckpoint *cancellation, utils::OwnedStdVector<TraversalStep> *traversal = nullptr,
 				utils::OwnedStdVector<BTreePageEntry> *leafEntries = nullptr, LeafRoute *leafRoute = nullptr,
 			utils::OwnedStdVector<BTreePageEntry> *decodedRootEntries = nullptr) const;
+        [[nodiscard]] std::optional<BTreePage> descendInitial(
+				const MetadataSnapshotPin &snapshot, const BTreePage &root,
+				std::optional<std::span<const std::byte>> key, BufferPoolReadHint leafReadHint,
+				const CancellationCheckpoint *cancellation, utils::OwnedStdVector<TraversalStep> *traversal,
+				utils::OwnedStdVector<BTreePageEntry> *leafEntries, LeafRoute *leafRoute,
+			utils::OwnedStdVector<BTreePageEntry> *decodedRootEntries, InitialKeyWindow *window) const;
 		[[nodiscard]] LeafRoute advanceToExpectedSiblingLeaf(const MetadataSnapshotPin &snapshot,
 																 utils::OwnedStdVector<TraversalStep> &traversal,
 																					 const CancellationCheckpoint *cancellation) const;

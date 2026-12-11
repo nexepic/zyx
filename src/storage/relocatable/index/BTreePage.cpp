@@ -273,7 +273,10 @@ namespace graph::storage {
 			}
 			// Reserve the complete reconstructed key once. Growing a shared-prefix
 			// vector during suffix insertion otherwise retains nearly double capacity.
-			auto &entry = destination();
+			auto &entry = [&]() -> BTreePageEntry & {
+                if constexpr (std::is_invocable_v<Destination, size_t>) return destination(static_cast<size_t>(shared + suffixBytes));
+                else return destination();
+            }();
 			auto &key = entry.key;
             key.resize(static_cast<size_t>(shared + suffixBytes));
             std::copy_n(previous.begin(), static_cast<size_t>(shared), key.begin());
@@ -618,6 +621,65 @@ namespace graph::storage {
 		return entries;
 	}
 
+	utils::OwnedStdVector<BTreePageEntry> decodeInitialWindow(BTreeNodeKind kind, std::span<const std::byte> bytes,
+															 BTreeLeafValueLayout leafValueLayout, InitialKeyWindow &window) {
+		debug::PerfTrace::addValue("native_btree.read.packed_page_decodes", 1);
+		validateValueLayout(kind, leafValueLayout);
+		const bool includesValue = storesValue(kind, leafValueLayout);
+		const PackedHeader header = decodePackedHeader(bytes);
+		const utils::OwnedStdVector<uint32_t> offsets = restartOffsets(bytes, header);
+		utils::OwnedStdVector<BTreePageEntry> entries;
+		entries.reserve(header.entry_count);
+		std::span<const std::byte> previous;
+		const std::span<const std::byte> stream = bytes.subspan(header.stream_offset, header.stream_bytes);
+		size_t offset = 0U;
+        size_t first=header.entry_count, after=header.entry_count;
+        bool dropOlder=false,dropPrevious=false;
+		for (uint32_t index = 0U; index < header.entry_count; ++index) {
+			const bool restart = (index % header.restart_interval) == 0U;
+			if (restart && offset != offsets[index / header.restart_interval]) {
+				throwBTreePageError(FormatError::FERR_INVALID_HEADER,
+									"relocatable packed B+Tree restart offset does not point to an entry");
+			}
+			// Construct keys in their reserved final slots: moving an owned vector
+			// needs a second, genuinely allocated empty-container proxy on MSVC.
+			if (!decodeOneTo(stream, offset, previous, restart, includesValue,
+					[&](size_t bytes) -> BTreePageEntry & {
+						entries.resize(static_cast<size_t>(index) + 1U);
+						if(dropOlder && entries[index-2].key.capacity()==bytes) entries.back().key.swap(entries[index-2].key);
+                        return entries.back();
+					})) {
+				throwBTreePageError(FormatError::FERR_BUFFER_TOO_SMALL,
+									"relocatable packed B+Tree entry stream ended early");
+			}
+			auto &entry = entries.back();
+			if (index != 0U && !lessKey(entries[index - 1U].key, entry.key)) {
+				throwBTreePageError(FormatError::FERR_INVALID_HEADER,
+									"relocatable packed B+Tree entries are not strictly ordered");
+			}
+			if (kind == BTreeNodeKind::BPN_INTERNAL && !PageId(entry.value_or_child).isValid()) {
+				throwBTreePageError(FormatError::FERR_INVALID_HEADER,
+									"relocatable packed internal B+Tree entry has an invalid child Page ID");
+			}
+			// The reserved output owns this prefix until the next entry is decoded.
+			const auto view=std::span<const std::byte>(entry.key);
+            window.outsideParent |= (window.parentFirst && lessKey(view,*window.parentFirst)) || (window.parentEnd && !lessKey(view,*window.parentEnd));
+            if(first==header.entry_count && !lessKey(view,window.first)) first=index;
+            if(after==header.entry_count && lessKey(window.lastPrefix,view.first(std::min(view.size(),window.lastPrefix.size())))) after=index;
+            dropOlder=dropPrevious;
+            dropPrevious=index>0 && (index<first || index>after);
+            previous=entries.back().key;
+		}
+		if (offset != stream.size()) {
+			throwBTreePageError(FormatError::FERR_INVALID_HEADER,
+								"relocatable packed B+Tree entry stream has trailing bytes");
+		}
+		// Preserve the physical first/last keys and the first out-of-window lookahead.
+        if(after<header.entry_count && after+2U<header.entry_count)entries.erase(entries.begin()+after+1,entries.end()-1);
+        if(first>1 && entries.size()>1)entries.erase(entries.begin()+1,entries.begin()+std::min<size_t>(first,entries.size()-1));
+        return entries;
+	}
+
 	void PackedBTreePageCodec::validate(BTreeNodeKind kind, std::span<const std::byte> bytes,
 															 BTreeLeafValueLayout leafValueLayout) {
 		debug::PerfTrace::addValue("native_btree.read.packed_page_decodes", 1);
@@ -861,7 +923,15 @@ namespace graph::storage {
         return page;
     }
 
-	BTreePage BTreePage::openFixedKeys(SlottedPage source,
+	BTreePage BTreePage::openInitial(SlottedPage image, utils::OwnedStdVector<BTreePageEntry> &out, InitialKeyWindow &window){
+        BTreePage page(std::move(image));
+        const auto payload=page.validatePackedEnvelope();const auto header=page.header();
+        out=withIndexRecord(page.page_,payload,[&](auto bytes){
+            if(header.kind!=BTreeNodeKind::BPN_LEAF)return PackedBTreePageCodec::decode(header.kind,bytes,header.leaf_value_layout);
+            return decodeInitialWindow(header.kind,bytes,header.leaf_value_layout,window);
+        });return page;
+    }
+    BTreePage BTreePage::openFixedKeys(SlottedPage source,
 		utils::OwnedStdVector<BTreeFixedKey> &keys, size_t keyWidth) {
 		BTreePage page(std::move(source));
 		const auto payload = page.validatePackedEnvelope();

@@ -11,6 +11,8 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <stop_token>
+#include <system_error>
 #include <utility>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -55,6 +57,8 @@ public:
 	// embedding provide an equivalent platform-specific resident metric.
 	QueryGuard(int64_t timeoutMs, int64_t memoryLimitMb, MemoryUsageSampler memoryUsageSampler = {});
 
+	void setStopToken(std::stop_token stop) noexcept { stop_ = std::move(stop); }
+
 	inline void check() {
 		if (ZYX_LIKELY((++counter_ & CHECK_MASK) != 0)) return;
 		checkSlow();
@@ -80,6 +84,7 @@ private:
 	static constexpr uint32_t CHECK_MASK = 1023;
 	bool timeoutEnabled_ = false;
 	bool memoryEnabled_ = false;
+    std::stop_token stop_{};
 };
 
 } // namespace graph::query

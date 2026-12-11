@@ -109,6 +109,10 @@ namespace graph::storage {
         return BTreePage::openDecoded(pages_.read(snapshot, pageId, hint), decodedEntries);
     }
 
+    BTreePage BTreePageStore::readInitial(const MetadataSnapshotPin &snapshot, PageId pageId, utils::OwnedStdVector<BTreePageEntry> &out, BufferPoolReadHint hint, InitialKeyWindow &window) const {
+        utils::OwnedAllocationScope allocation(utils::OwnedAllocationScope::active() ? utils::OwnedAllocationScope::owner() : (snapshot.readContext() ? snapshot.readContext()->memoryOwner() : nullptr));
+        return BTreePage::openInitial(pages_.read(snapshot,pageId,hint),out,window);
+    }
     BTreePage BTreePageStore::readFixedKeys(const MetadataSnapshotPin &snapshot, PageId pageId,
             utils::OwnedStdVector<BTreeFixedKey> &keys, size_t keyWidth, BufferPoolReadHint hint) const {
         utils::OwnedAllocationScope allocation(utils::OwnedAllocationScope::active() ? utils::OwnedAllocationScope::owner()
