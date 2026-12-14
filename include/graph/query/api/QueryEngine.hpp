@@ -98,7 +98,8 @@ namespace graph::query {
 		 * @brief Builds a QueryPlan from a query string (parse + optimize + cache).
 		 *        Does NOT execute. Use executePlan() to run the result.
 		 */
-		QueryPlan buildPlan(const std::string &query, Language lang = Language::Cypher);
+		QueryPlan buildMemberPlan(const std::string&, QueryContext&);
+        QueryPlan buildPlan(const std::string &query, Language lang = Language::Cypher);
 
 		/**
 		 * @brief Executes a pre-built QueryPlan with access control checks.

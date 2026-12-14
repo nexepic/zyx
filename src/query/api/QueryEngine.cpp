@@ -644,7 +644,18 @@ namespace graph::query {
 		return execute(query, QueryContext{}, lang);
 	}
 
-	QueryPlan QueryEngine::buildPlan(const std::string &query, const Language lang) {
+	QueryPlan QueryEngine::buildMemberPlan(const std::string &query, QueryContext &context) {
+        const auto policy = nativeConfigurationService_ ? nativeConfigurationService_->queryResourcePolicy()
+            : NativeQueryResourcePolicy{};
+        return withQueryMemoryPolicy(policy, [&] {
+            
+            if (logicalBackend_) context.resource_account = validatedQueryResourceAccount(context.resource_account,
+                *logicalBackend_, logicalReadOptions_.bounds.maximum_materialized_bytes, policy);
+            return buildPlanWithAccount(query, Language::Cypher, context.resource_account);
+        });
+    }
+
+    QueryPlan QueryEngine::buildPlan(const std::string &query, const Language lang) {
         const auto policy = nativeConfigurationService_ ? nativeConfigurationService_->queryResourcePolicy()
             : NativeQueryResourcePolicy{};
         return withQueryMemoryPolicy(policy, [&] {
