@@ -106,6 +106,7 @@
 			utils::AdmissionPmrUnorderedMap<uint64_t, storage::LogicalGraphEdge> edge_cache{&entity_cache_memory};
 			size_t materialized_cache_bytes = 0U;
 			std::optional<detail::BoundExecutionProgram> bound_program{};
+const logical::LogicalOperator *trialAggregate=nullptr;
 		};
 
         struct BorrowedPatternNode {

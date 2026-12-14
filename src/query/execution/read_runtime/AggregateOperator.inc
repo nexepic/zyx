@@ -843,7 +843,7 @@
                         }
 #endif
 					}
-					const auto consumeAggregateRow = [&](LogicalPlanReadRow row,
+					const auto consumeAggregateRef = [&](LogicalPlanReadRow &row,
 														 MaterializedByteReservation inputRowBytes) {
 						ScopedBoundInputs scopedInputs(state, boundInputs, row);
 						if (countOnlyAggregate) {
@@ -965,7 +965,8 @@
 					};
 					// Aggregate already consumes every input row. Its own all-selected batch
 					// only delayed accumulation and duplicated the source's row storage.
-					const auto consumeUnchargedAggregateRow = [&](LogicalPlanReadRow row) {
+					const auto consumeAggregateRow=[&](LogicalPlanReadRow row,MaterializedByteReservation r){return consumeAggregateRef(row,std::move(r));};
+const auto consumeUnchargedAggregateRow = [&](LogicalPlanReadRow row) {
 						return consumeAggregateRow(std::move(row),
 												   MaterializedByteReservation(&state.shared.materialized_budget));
 					};
@@ -994,7 +995,141 @@
 							selectBatchableExpressions(aggregateCandidates);
 					const std::vector<std::string> completeEntityVariables =
 							selectBatchableCompleteEntityVariables(aggregateCandidates);
-					std::optional<bool> batchedProperties;
+					std::optional<bool> batchedProperties=[&]()->std::optional<bool>{
+ if(state.shared.trialAggregate!=&aggregate||state.shared.mutation_selection||!directFilter||!state.shared.context||!groupExpressions.empty()||localJoin||functions.size()!=2||
+ functions[0]!=AggregateFunctionType::AGG_COUNT||functions[1]!=AggregateFunctionType::AGG_MAX||aggregations[0].argument||aggregations[0].distinct||aggregations[1].distinct||
+ !state.shared.snapshot.supportsResumableEdgePropertyCells())return {};
+ // Legacy local-only budgets use a different carrier and retry contract.
+ // Decide before acquiring slots or visiting any edge.
+ if(!state.shared.context->resource_account)return {};
+ auto tr=dynamic_cast<const logical::LogicalTraversal*>(directInput);
+ auto pred=dynamic_cast<const expressions::BinaryOpExpression*>(directFilter->getPredicate().get());
+ if(!tr||tr->getDirection()!="out"||tr->getEdgeType().empty()||!tr->getTargetLabels().empty()||!tr->getEdgeProperties().empty()||!tr->getTargetProperties().empty()||
+ tr->getSourceVar()==tr->getTargetVar()||tr->getEdgeVar()==tr->getSourceVar()||tr->getEdgeVar()==tr->getTargetVar()||!pred||pred->getOperator()!=expressions::BinaryOperatorType::BOP_GREATER_EQUAL)return {};
+ auto scan=dynamic_cast<const logical::LogicalNodeScan*>(&requireOnlyChild(*tr));
+ if(!scan||!scan->getLabels().empty()||!scan->getPropertyPredicates().empty()||!scan->getRangePredicates().empty()||scan->getCompositeEquality()||!scan->getParameterPropertyPredicates().empty())return {};
+ using Ref=expressions::VariableReferenceExpression;
+ auto left=dynamic_cast<const Ref*>(pred->getLeft());auto arg=dynamic_cast<const Ref*>(aggregations[1].argument.get());
+ auto p=dynamic_cast<const expressions::ParameterExpression*>(pred->getRight());
+ if(!p||!left||!arg||!left->hasProperty()||!arg->hasProperty()||left->getVariableName()!=tr->getEdgeVar()||arg->getVariableName()!=tr->getEdgeVar()||left->getPropertyName()!=arg->getPropertyName())return {};
+ auto &params=state.shared.context->parameters;auto pos=params.find(p->getParameterName());
+ if(pos==params.end()||pos->second.getType()!=PropertyType::INTEGER)return {};
+ auto* provider=dynamic_cast<const storage::PinnedEntityBoundsProvider*>(&state.shared.snapshot);
+ if(!provider||!provider->pinnedEntityBounds())return {};
+ auto &budget=state.shared.materialized_budget;
+ struct Slot{storage::EntityRef edge; PropertyValue v;bool seen=false;};
+ auto capacity=[&]{return std::min({size_t(512),size_t(state.shared.bounds.maximum_rows),std::max<size_t>(1,budget.available()/8/(sizeof(LogicalPlanReadRow)+detail::executionBindingNodeBytes<decltype(LogicalPlanReadRow::values)>()))});};
+ auto bytes=[](const Slot&){return sizeof(Slot);};
+ auto aggBytes=[&](const Slot& s){
+  if(s.v.getType()==PropertyType::INTEGER)return sizeof(Slot);
+  size_t cost=retainedExpressionValueBytes(s.v,state);
+  return checkedSizeAdd(sizeof(Slot),cost-std::min(cost,sizeof(PropertyValue)),"typed retained");
+ };
+ auto ac=capacity();if(!ac)return {};
+ BoundedBatch<Slot> agg(ac,state.shared.bounds.maximum_materialized_bytes,aggBytes,&budget,true,sizeof(Slot));agg.reserve(ac);
+ auto fc=capacity();BoundedBatch<Slot> filter(fc,state.shared.bounds.maximum_materialized_bytes,bytes,&budget,true,sizeof(Slot));filter.reserve(fc);
+ MaterializedByteReservation frame(&budget),payload(&budget);
+ LogicalPlanReadRow row;
+ const auto& var=tr->getEdgeVar(); const auto& key=left->getPropertyName();
+ frame.set(sizeof(row)+detail::executionBindingNodeBytes<decltype(row.values)>()+detail::executionBindingNodeBytes<decltype(row.property_cache)>()+detail::executionBindingNodeBytes<typename decltype(row.property_cache)::mapped_type>());
+ row.values.emplace(var,storage::EntityRef{});auto& cell=row.property_cache[var][key];
+ frame.set(logicalReadRowBytes(row,state.shared.context));
+ size_t seen=0,passed=0,narrow=0,generic=0,missing=0;
+ bool scalarBatch=true;
+ size_t largestSurvivor=0;
+ auto drainTyped=[&](){
+  largestSurvivor=0;
+  std::reverse(agg.values().begin(),agg.values().end());
+  while(agg.size()){
+   auto x=agg.popBackCharged();row.values.at(var)=x.value.edge;
+   std::swap(cell,x.value.v);
+   consumeAggregateRef(row,std::move(x.reservation));
+   std::swap(cell,x.value.v);
+  }
+ };
+ // Only local field staging pressure can split. No source validation, predicate
+ // or accumulator update is replayed. Real account denials propagate.
+ struct FieldPressure {};
+ auto flushTyped=[&]{
+  std::reverse(filter.values().begin(),filter.values().end());
+  size_t window=filter.size();
+  while(filter.size()){
+  const auto count=std::min(window,filter.size());
+  auto slot=[&](size_t i)->Slot&{return filter.values()[filter.size()-1-i];};
+  try {
+  detail::BudgetMemoryResource mem(budget);
+  utils::AdmissionPmrVector<uint64_t> ids(&mem);
+  ids.reserve(count);for(size_t i=0;i<count;++i)ids.push_back(slot(i).edge.entity_id);
+  utils::AdmissionPmrVector<size_t> order(&mem);
+  if(!std::ranges::is_sorted(ids)){
+    order.reserve(ids.size());for(size_t i=0;i<ids.size();++i)order.push_back(i);
+    std::ranges::sort(order,[&](size_t a,size_t b){return ids[a]<ids[b];});
+    std::ranges::sort(ids);
+  }
+  scalarBatch=true;std::string_view k=key;
+  auto take=[&](size_t i,size_t j,std::optional<PropertyValue> value){
+   checkGuard(state);
+   if(!order.empty())i=order.at(i);
+   if(i>=count||j||slot(i).seen)throw std::logic_error("trial cell");
+   auto &s=slot(i);s.seen=true;
+   if(value){
+    auto tag=value->getType();
+    if(tag!=PropertyType::INTEGER&&tag!=PropertyType::NULL_TYPE)scalarBatch=false;
+    s.v=std::move(*value);
+   }
+  };
+  auto admit=[&](size_t n){const auto next=checkedSizeAdd(payload.bytes(),n,"typed field size overflow");
+   if(payload.wouldExceed(next))throw FieldPressure{};
+   payload.set(next);};
+  state.shared.snapshot.readEdgePropertyCellsSortedWithAdmission(ids,{&k,1},take,admit);
+  }catch(const FieldPressure&){
+   for(size_t i=0;i<count;++i){auto& s=slot(i);s.v=PropertyValue{};s.seen=false;}
+   payload.reset();checkGuardNow(state);
+   if(count<2)throw std::runtime_error("logical-plan Property batch exceeded its byte bound");
+   debug::PerfTrace::addValue("logical_plan.property_prefetch_split_batches",1);
+   window=count/2;continue;
+  }
+  if(scalarBatch)++narrow;else ++generic;
+  if(debug::PerfTrace::areValuesEnabled())
+   debug::PerfTrace::addValue(scalarBatch?"typed.scalar.rows":"typed.generic.rows",count);
+  for(size_t i=0;i<count;++i){
+   checkGuard(state);auto x=filter.popBackCharged();bool match=false;
+   if(scalarBatch){
+    auto& v=x.value.v;
+    if(v.getType()==PropertyType::NULL_TYPE)++missing;
+    match=booleanOrNull(comparison(pred->getOperator(),v,requireScalarParameter(*p,row,state)))==true;
+   }else{
+    row.values.at(var)=x.value.edge;
+    std::swap(cell,x.value.v);
+    match=booleanOrNull(evaluateScalarExpression(*directFilter->getPredicate(),row,state))==true;
+    std::swap(cell,x.value.v);
+   }
+   if(match){++passed;
+    size_t extra=aggBytes(x.value)-sizeof(Slot);
+    if(extra)x.reservation.absorb(payload.splitOff(std::min(extra,payload.bytes())));
+    x.reservation.set(sizeof(Slot)+extra);
+    // Account owned values using the ordinary batch's two-row headroom rule.
+    const auto rowBytes=sizeof(Slot)+extra;
+    const auto allowance=checkedSizeAdd(checkedSizeAdd(budget.available(),agg.enrichmentReservation().bytes(),
+       "typed input allowance overflowed"),x.reservation.bytes(),"typed input allowance overflowed");
+    const auto headroom=checkedSizeMul(std::max(largestSurvivor,rowBytes),2U,"typed headroom overflowed");
+    const auto input=allowance-std::min(allowance,headroom);
+    if(!agg.empty()&&(agg.wouldExceedBytes(x.value)||rowBytes>input-std::min(input,agg.bytes())))drainTyped();
+    largestSurvivor=std::max(largestSurvivor,rowBytes);
+    agg.appendCharged(std::move(x.value),std::move(x.reservation));
+    if(agg.size()==ac||agg.bytes()>input)drainTyped();}
+  }
+  payload.reset();
+  }
+ };
+ const std::function<bool(const storage::EntityRef&)> receiver=[&](const storage::EntityRef&e){++seen;checkGuardNow(state);filter.append(Slot{e,{}});if(filter.size()==fc)flushTyped();return true;};
+ auto done=tryVisitDirectTraversal(*tr,state,[](LogicalPlanReadRow)->bool{throw std::logic_error("trial traversal");},nullptr,&receiver);
+ if(!done)return {};
+ flushTyped();drainTyped();
+ if(std::getenv("ZYX_TYPED_LOG"))fprintf(stderr,"TYPED %zu %zu %zu %zu narrow=%zu generic=%zu nullNarrow=%zu\n",fc,ac,seen,passed,narrow,generic,missing);
+ return done;
+}();
+
 					if (!aggregateColumnReceiver && countOnlyAggregate && directFilter && directFilter->getPredicate() &&
 						canDeferCertifiedFields(state) &&
 						directInput->getType() == logical::LogicalOpType::LOP_NODE_SCAN) {
@@ -1028,7 +1163,7 @@
 					// Complete-Entity expressions are different: COUNT(properties(n)) still
 					// needs the complete map, so that requirement is batched even for a
 					// count-only aggregate.
-					if (!aggregateColumnReceiver && ((!aggregatePropertyExpressions.empty() && !countOnlyAggregate) ||
+					if (!batchedProperties.has_value() && !aggregateColumnReceiver && ((!aggregatePropertyExpressions.empty() && !countOnlyAggregate) ||
 						!completeEntityVariables.empty())) {
 						batchedProperties = tryVisitBatchedPropertyExpressions(
 								requireOnlyChild(aggregate), aggregatePropertyExpressions, state,

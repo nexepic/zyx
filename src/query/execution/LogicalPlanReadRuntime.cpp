@@ -297,6 +297,12 @@ namespace graph::query::execution {
 				allowCrossRowEntityBatches, residentOutputBatchBytes, mutationSelection ? &root : nullptr};
 			ExecutionState state{shared, {}};
             state.analysis = analysis;
+
+            if(context && allowCrossRowEntityBatches && !mutationSelection && std::getenv("ZYX_FIRST_TRIAL")){
+                const auto* top=&root;
+                if(top->getType()==logical::LogicalOpType::LOP_PROJECT)top=&requireOnlyChild(*top);
+                if(top->getType()==logical::LogicalOpType::LOP_AGGREGATE)shared.trialAggregate=top;
+            }
 			// A top-level property projection consumes at most one row per
 			// traversal edge. Only that shape can budget target lookahead
 			// from the number of edges already examined.

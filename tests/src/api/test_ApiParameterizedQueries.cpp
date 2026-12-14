@@ -326,3 +326,50 @@ TEST_F(CppApiTest, InParameterUsesCurrentStatementKeysAndPreservesNullShortCircu
     check(Params{{"value", int64_t{7}}, {"keys", keys}}, true);
     tx.commit();
 }
+
+#include "graph/debug/PerfTrace.hpp"
+#include <cstdlib>
+
+TEST_F(CppApiTest, FirstBatchMixedDomainAndFallback) {
+    auto w = db->beginTransaction();
+    auto a = w.createNode("N", {}), b = w.createNode("N", {});
+    for (int i = 0; i < 1234; ++i) {
+        std::unordered_map<std::string, zyx::Value> fields;
+        if (i % 9) fields["i"] = int64_t(i);
+        if (i == 670) fields["i"] = 2000.5;
+        (void)w.createEdge(a, i % 7 ? b : a, "E", fields);
+    }
+    w.commit();
+    using T = graph::debug::PerfTrace;
+    struct Counts { int64_t scalar = 0, generic = 0; } counts;
+    struct Restore { bool old; ~Restore() { T::setValueCollectionEnabled(old); } } restore{T::areValuesEnabled()};
+    T::setValueCollectionEnabled(true);
+    T::ScopedObserver observer(&counts, [](void* p, std::string_view key, int64_t n, bool duration) noexcept {
+        if (duration) return;
+        auto& seen = *static_cast<Counts*>(p);
+        if (key == "typed.scalar.rows") seen.scalar += n;
+        if (key == "typed.generic.rows") seen.generic += n;
+    });
+    auto tx = db->beginReadOnlyTransaction();
+    const std::string query = "MATCH ()-[e:E]->() WHERE e.i >= $lo RETURN count(*) AS n,max(e.i) AS last";
+    auto r = tx.execute(query, {{"lo", int64_t{1}}});
+    ASSERT_TRUE(r.isSuccess()) << r.getError();
+    ASSERT_TRUE(r.hasNext());
+    r.next();
+    EXPECT_EQ(std::get<int64_t>(r.get(0)), 1096);
+    EXPECT_EQ(std::get<double>(r.get(1)), 2000.5);
+    EXPECT_FALSE(r.hasNext());
+    if (std::getenv("ZYX_FIRST_TRIAL")) {
+        EXPECT_GT(counts.scalar, 0);
+        EXPECT_GT(counts.generic, 0);
+        EXPECT_EQ(counts.scalar + counts.generic, 1234);
+    } else EXPECT_EQ(counts.scalar + counts.generic, 0);
+    counts = {};
+    EXPECT_FALSE(tx.execute(query).isSuccess());
+    auto one = tx.execute("MATCH ()-[e:E]->() RETURN id(e) LIMIT 1");
+    ASSERT_TRUE(one.isSuccess()) << one.getError();
+    ASSERT_TRUE(one.hasNext());
+    one.next();
+    EXPECT_FALSE(one.hasNext());
+    EXPECT_EQ(counts.scalar + counts.generic, 0);
+}
