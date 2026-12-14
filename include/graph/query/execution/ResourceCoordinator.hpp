@@ -91,6 +91,7 @@ public:
 	DatabaseResourceBudget &operator=(const DatabaseResourceBudget &) = delete;
 	[[nodiscard]] ResourceUsage usage() const { std::lock_guard lock(process_.mutex_); return usage_; }
 	[[nodiscard]] size_t maximum() const noexcept { return limits_.total; }
+    bool singleSlot() const noexcept {return maximum_queries_==1U;}
     [[nodiscard]] size_t classMaximum(ResourceClass kind) const {
         const auto index = static_cast<size_t>(kind);
         if (index >= RESOURCE_CLASS_COUNT) throw std::invalid_argument("unknown resource class");
@@ -189,6 +190,34 @@ private:
 // A lease is confined to its allocator/task; independent leases may be used
 // concurrently. Destroy held allocations before refunding their lease.
 class ResourceLease final {
+public:
+    // Atomically move an already admitted, fixed QUERY allocation into
+    // database/process ownership without retaining the execution slot.
+    class Resident final {
+        std::shared_ptr<DatabaseResourceBudget> db_;
+        size_t bytes_=0;
+    public:
+        Resident()=default;
+        Resident(const Resident&)=delete;
+        Resident& operator=(const Resident&)=delete;
+        void take(ResourceLease &lease) {
+            auto *a=lease.account_;
+            if(db_ || !a || !a->database_owner_ || !lease.bytes_ ||
+               a->resourceClass()!=ResourceClass::RCK_QUERY) throw std::logic_error("invalid resident transfer");
+            std::lock_guard lock(a->database_.process_.mutex_);
+            db_=a->database_owner_;
+            bytes_=std::exchange(lease.bytes_,0U);
+            a->used_-=bytes_;
+        }
+        ~Resident(){
+            if(!db_)return;
+            constexpr auto k=static_cast<size_t>(ResourceClass::RCK_QUERY);
+            auto &p=db_->process_;
+            std::lock_guard lock(p.mutex_);
+            db_->usage_.total-=bytes_;db_->usage_.classes[k]-=bytes_;
+            p.usage_.total-=bytes_;p.usage_.classes[k]-=bytes_;
+        }
+    };
 public:
 	explicit ResourceLease(ResourceAccount &account) noexcept : account_(&account) {}
 	explicit ResourceLease(std::shared_ptr<ResourceAccount> account) : owner_(std::move(account)), account_(owner_.get()) {

@@ -1,3 +1,4 @@
+#include "MembershipScratch.hpp"
 /**
  * @file CatalogPage.cpp
  * @brief Explicit fixed-size codec for a relocatable Catalog leaf metadata page.
@@ -148,7 +149,7 @@ namespace graph::storage {
 									  "nonempty relocatable Catalog leaf needs a segment range");
 			}
 
-			std::unordered_map<uint64_t, SegmentState> physicalSlots;
+			auto validateSlots=[&](auto &physicalSlots){
 			physicalSlots.reserve(page.entries.size());
 			auto claimSlot = [&](PhysicalSlotId slot, SegmentState state) {
 				auto [position, inserted] = physicalSlots.emplace(slot.value(), state);
@@ -170,7 +171,15 @@ namespace graph::storage {
 				claimSlot(entry.physical_slot, entry.state);
 				previousSegmentId = entry.segment_id;
 			}
-			if (page.minimum_segment_id != page.entries.front().segment_id ||
+			};
+            if(auto* memory=pintrial::Scratch::current){
+                std::pmr::unordered_map<uint64_t,SegmentState> slots(memory);
+                validateSlots(slots);
+            }else{
+                std::unordered_map<uint64_t,SegmentState> slots;
+                validateSlots(slots);
+            }
+            if (page.minimum_segment_id != page.entries.front().segment_id ||
 				page.maximum_segment_id != page.entries.back().segment_id) {
 				throwCatalogPageError(FormatError::FERR_INVALID_HEADER,
 									  "relocatable Catalog leaf range does not match its entries");

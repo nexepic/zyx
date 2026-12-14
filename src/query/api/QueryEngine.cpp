@@ -644,7 +644,18 @@ namespace graph::query {
 		return execute(query, QueryContext{}, lang);
 	}
 
-	QueryPlan QueryEngine::buildPlan(const std::string &query, const Language lang) {
+	QueryPlan QueryEngine::buildMemberPlan(const std::string &query, QueryContext &context) {
+        const auto policy = nativeConfigurationService_ ? nativeConfigurationService_->queryResourcePolicy()
+            : NativeQueryResourcePolicy{};
+        return withQueryMemoryPolicy(policy, [&] {
+            
+            if (logicalBackend_) context.resource_account = validatedQueryResourceAccount(context.resource_account,
+                *logicalBackend_, logicalReadOptions_.bounds.maximum_materialized_bytes, policy);
+            return buildPlanWithAccount(query, Language::Cypher, context.resource_account);
+        });
+    }
+
+    QueryPlan QueryEngine::buildPlan(const std::string &query, const Language lang) {
         const auto policy = nativeConfigurationService_ ? nativeConfigurationService_->queryResourcePolicy()
             : NativeQueryResourcePolicy{};
         return withQueryMemoryPolicy(policy, [&] {
@@ -841,6 +852,16 @@ namespace graph::query {
 	QueryResult QueryEngine::executePlanWithLogicalTransactionOverlay(
 			QueryPlan plan, const QueryContext &ctx, storage::LogicalGraphReadBackend &readBackend,
 			storage::LogicalGraphWriteBackend &writeBackend, gds::LogicalProjectionCatalog *transactionProjectionCatalog) {
+        return executeTransactionOverlay(std::move(plan), ctx, readBackend, writeBackend, transactionProjectionCatalog, nullptr);
+    }
+    QueryResult QueryEngine::executeAnalyticalTransactionOverlay(
+			QueryPlan plan, const QueryContext &ctx, storage::LogicalGraphReadBackend &readBackend,
+			storage::LogicalGraphWriteBackend &writeBackend, gds::LogicalProjectionCatalog *transactionProjectionCatalog, std::stop_token stop) {
+        return executeTransactionOverlay(std::move(plan), ctx, readBackend, writeBackend, transactionProjectionCatalog, &stop);
+    }
+    QueryResult QueryEngine::executeTransactionOverlay(
+			QueryPlan plan, const QueryContext &ctx, storage::LogicalGraphReadBackend &readBackend,
+			storage::LogicalGraphWriteBackend &writeBackend, gds::LogicalProjectionCatalog *transactionProjectionCatalog, const std::stop_token *analysis) {
 		if (!plan.root) {
 			return QueryResult{};
 		}
@@ -865,7 +886,8 @@ namespace graph::query {
 				: NativeQueryResourcePolicy{};
         return withQueryMemoryPolicy(resourcePolicy, [&]() -> QueryResult {
 		QueryGuard defaultGuard(resourcePolicy.timeout_ms, resourcePolicy.maximum_memory_mb);
-		auto account = validatedQueryResourceAccount(ctx.resource_account, *logicalBackend_,
+		if (analysis) defaultGuard.setStopToken(*analysis);
+        auto account = validatedQueryResourceAccount(ctx.resource_account, *logicalBackend_,
 				logicalReadOptions_.bounds.maximum_materialized_bytes, resourcePolicy);
 		auto parameterCredit = admitQueryParameterCopy(ctx, account);
 		QueryContext logicalContext = ctx;
@@ -913,7 +935,10 @@ namespace graph::query {
 				return runtime.execute(executionRoot, logicalReadOptions_.bounds, logicalContext);
 			}
 			execution::LogicalPlanReadRuntime runtime(readBackend);
-			return runtime.executeToQueryResult(executionRoot, logicalReadOptions_.bounds, logicalContext);
+			auto bounds=logicalReadOptions_.bounds;
+            if (analysis) bounds.maximum_materialized_bytes=std::min(bounds.maximum_materialized_bytes,logicalContext.resource_account->maximum());
+            return analysis ? runtime.executeAnalyticalResult(executionRoot, bounds, logicalContext, *analysis)
+                : runtime.executeToQueryResult(executionRoot, bounds, logicalContext);
 		};
 		if (!profilePlan) {
 			return executeOverlayRoot();

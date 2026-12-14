@@ -1,3 +1,4 @@
+#include "MembershipScratch.hpp"
 /**
  * @file EntityPageStore.cpp
  * @brief Snapshot-safe Node and Edge persistence on fixed relocatable pages.
@@ -508,7 +509,7 @@ namespace graph::storage {
 		size_t visited = 0U;
 		std::optional<ReadPage> currentPage;
 		PageId currentPageId;
-		return metadata_.visitNodePageLocationsUntil(snapshot, [&](const EntityPageLocation &entry) {
+		auto visit= [&](const EntityPageLocation &entry) {
 			if (visited == maximumRecords) {
 				return false;
 			}
@@ -533,7 +534,9 @@ namespace graph::storage {
 				debug::PerfTrace::addValue("native_graph.read.node_page_scan.records", 1);
 			}
 			return visitor(entry.entity_id, *record) && visited < maximumRecords;
-		});
+		};
+        if(pintrial::Scratch::current)return metadata_.visitNodePageLocationsUntil(snapshot,std::ref(visit));
+        return metadata_.visitNodePageLocationsUntil(snapshot,visit);
 	}
 
 	bool EntityPageStore::visitEdgesUntil(

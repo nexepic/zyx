@@ -81,6 +81,7 @@ namespace graph::query::execution {
             return headroom;
 		}
 		[[nodiscard]] size_t used() const noexcept { return used_bytes_; }
+        [[nodiscard]] size_t peakAdmitted() const noexcept {return peak_bytes_;}
 
         void reserveUnmanaged(size_t bytes) override { replace(0U, bytes); }
         void releaseUnmanaged(size_t bytes) noexcept override {

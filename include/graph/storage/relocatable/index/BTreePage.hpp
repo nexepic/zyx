@@ -108,7 +108,12 @@ namespace graph::storage {
 	// Packed page payload codec. Entries are prefix-compressed between restart
 	// points. Leaf pages optionally omit values entirely, while a lookup still
 	// probes raw bytes without first materializing the complete page.
-	class PackedBTreePageCodec final {
+	struct InitialKeyWindow {
+        std::span<const std::byte> first, lastPrefix;
+        std::optional<std::span<const std::byte>> parentFirst, parentEnd;
+        bool outsideParent = false;
+    };
+    class PackedBTreePageCodec final {
 	public:
 		[[nodiscard]] static size_t encodedSize(BTreeNodeKind kind, std::span<const BTreePageEntry> entries,
 			BTreeLeafValueLayout leafValueLayout = BTreeLeafValueLayout::BLVL_U64);
@@ -159,6 +164,7 @@ namespace graph::storage {
         // Adopt an already authenticated slotted page without serializing a second image.
         [[nodiscard]] static BTreePage open(SlottedPage page);
         [[nodiscard]] static BTreePage openDecoded(SlottedPage page, utils::OwnedStdVector<BTreePageEntry> &decodedEntries);
+        [[nodiscard]] static BTreePage openInitial(SlottedPage page, utils::OwnedStdVector<BTreePageEntry> &out, InitialKeyWindow &window);
 		[[nodiscard]] static BTreePage openFixedKeys(SlottedPage page,
 			utils::OwnedStdVector<BTreeFixedKey> &keys, size_t keyWidth);
         [[nodiscard]] static BTreePage openDecoded(const PageOwnerHeader &owner, std::span<const std::byte> bytes,

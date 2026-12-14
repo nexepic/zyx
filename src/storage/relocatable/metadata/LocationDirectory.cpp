@@ -1,3 +1,4 @@
+#include "MembershipScratch.hpp"
 /**
  * @file LocationDirectory.cpp
  * @brief Explicit codecs and COW trees for Page and Extent directories.
@@ -2476,10 +2477,10 @@ namespace graph::storage {
 		if (!rootReference.isValid()) {
 			return true;
 		}
-		std::set<PhysicalPageRef> visited;
+		auto walk=[&](auto &visited){
 		static_cast<void>(visited.insert(rootReference));
 		std::function<bool(const CatalogRadixPage &, uint64_t)> visitNode;
-		visitNode = [&](const CatalogRadixPage &node, uint64_t ordinalBase) {
+		auto descend = [&](const CatalogRadixPage &node, uint64_t ordinalBase) {
 			const uint64_t factor = radixFactor(node.level);
 			for (uint32_t index = 0; index < RSS_CATALOG_RADIX_FANOUT; ++index) {
 				const PhysicalPageRef childReference = node.children[index];
@@ -2527,7 +2528,16 @@ namespace graph::storage {
 			}
 			return true;
 		};
-		return visitNode(readRoot(pages_, superblock, directoryType), 0);
+		if(pintrial::Scratch::current)visitNode=std::ref(descend);
+        else visitNode=descend;
+        return visitNode(readRoot(pages_, superblock, directoryType), 0);
+        };
+        if(auto* memory=pintrial::Scratch::current){
+            std::pmr::set<PhysicalPageRef> visited(memory);
+            return walk(visited);
+        }
+        std::set<PhysicalPageRef> visited;
+        return walk(visited);
 	}
 
 	bool LocationDirectory::visitAfter(const Superblock &superblock, MetadataDirectoryType directoryType,

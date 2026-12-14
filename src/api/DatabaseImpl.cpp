@@ -1,3 +1,8 @@
+#include "PinMembership.hpp"
+#include "graph/query/logical/operators/LogicalFilter.hpp"
+#include "graph/query/logical/operators/LogicalTraversal.hpp"
+#include "graph/query/expressions/ParameterExpression.hpp"
+#include "graph/query/execution/ResourceCoordinator.hpp"
 /**
  * @file DatabaseImpl.cpp
  * @author Nexepic
@@ -1132,6 +1137,7 @@ namespace zyx {
 			registered_ = true;
 		}
 		void unregisterTransaction() noexcept {
+            membership.reset();
 			if (registered_ && dbImpl_ != nullptr) {
 				dbImpl_->unregisterPublicTransaction(this);
 				registered_ = false;
@@ -1143,7 +1149,8 @@ namespace zyx {
 		std::unique_ptr<graph::storage::LogicalGraphTransaction> logical_txn_;
 		std::unique_ptr<graph::storage::LogicalGraphTransactionOverlay> logical_overlay_;
 		std::unique_ptr<graph::query::gds::LogicalProjectionCatalog> logical_projection_catalog_;
-		DatabaseImpl *dbImpl_; // Non-owning reference to parent database
+		std::unique_ptr<pintrial::Table> membership;
+        DatabaseImpl *dbImpl_; // Non-owning reference to parent database
 		bool registered_ = false;
 	};
 
@@ -1200,7 +1207,72 @@ namespace zyx {
 	Transaction::Transaction(Transaction &&) noexcept = default;
 	Transaction &Transaction::operator=(Transaction &&) noexcept = default;
 
-	Result Transaction::execute(const std::string &cypher) const { return execute(cypher, {}); }
+	MembershipPreparation Transaction::prepareNodeMembership(size_t cap,std::stop_token stop) {
+ using S=MembershipStatus;
+ if(!impl_||!impl_->isActive())return {S::Inactive};
+ if(!impl_->isReadOnly())return {S::ReadOnlyRequired};
+ auto result=[](S status,const pintrial::Table&t){return MembershipPreparation{status,t.built,t.retained,t.peak};};
+ if(impl_->membership)return result(S::AlreadyReady,*impl_->membership);
+ if(stop.stop_requested())return {S::Cancelled};
+ constexpr size_t base=pintrial::Bootstrap<pintrial::rd::PrepaidMemoryResource>::limit+pintrial::Bootstrap<pintrial::Budget>::limit+pintrial::Bootstrap<pintrial::rd::ResourceAccount>::limit;
+ if(cap<base+pintrial::Builder::workspaceBytes)return {S::ResourceDenied};
+ auto backend=std::dynamic_pointer_cast<graph::storage::LogicalGraphReadBackend>(impl_->dbImpl_->db_.getStorageBackend());
+ if(!backend||!backend->queryResourceDomain())return {S::Unavailable};
+ if(cap>backend->queryResourceDomain()->maximum())return {S::ResourceDenied};
+ try {
+ auto acc=std::allocate_shared<pintrial::rd::ResourceAccount>(pintrial::Bootstrap<pintrial::rd::ResourceAccount>{},backend->queryResourceDomain(),pintrial::rd::ResourceClass::RCK_QUERY,cap);
+ pintrial::rd::ResourceLease control(acc);
+ if(!control.trySet(base))return {S::ResourceDenied};
+ pintrial::Builder storage(acc);
+ auto *temp=&storage;
+ auto *p=dynamic_cast<pintrial::Provider*>(&impl_->logical_txn_->readSnapshot());
+ if(!p)return {S::Unavailable};
+ bool ok=p->prepare(*temp,stop);
+ if(stop.stop_requested())return {S::Cancelled};
+ if(!ok)return {S::ResourceDenied};
+ if(temp->scratch.use_count()!=1||temp->scratch->used()!=0||temp->mem.use_count()!=1 || temp->mem->used()!=temp->bits.capacity()*sizeof(uint64_t))return {S::Unavailable};
+ // Both buffers are live during this bounded copy. Reserve before allocating.
+ pintrial::rd::ResourceLease retained(acc);
+ const size_t n=temp->bits.size();
+ const size_t bytes=sizeof(pintrial::Table)+n*sizeof(uint64_t);
+ if(!retained.trySet(bytes))return {S::ResourceDenied};
+ auto table=std::make_unique<pintrial::Table>();
+ table->singleSlot=backend->queryResourceDomain()->singleSlot();table->words=n;table->built=temp->built;table->pin=temp->pin;table->ctx=temp->ctx;
+ table->peak=std::max(base+pintrial::Builder::workspaceBytes+temp->mem->peakAdmitted(),acc->used());table->retained=bytes;
+ if(n){
+   table->bits=std::make_unique<uint64_t[]>(n);
+   std::copy_n(temp->bits.data(),n,table->bits.get());
+ }
+ if(stop.stop_requested())return {S::Cancelled};
+ table->grant.take(retained);
+ impl_->membership=std::move(table);
+ return result(S::Ready,*impl_->membership);
+ }catch(const pintrial::rd::ResourceAdmissionDenied&){return {S::ResourceDenied};}
+ catch(const graph::query::execution::MaterializedByteLimitExceeded&){return {S::ResourceDenied};}
+}
+static bool canUseMembership(const graph::query::QueryPlan& plan,const std::unordered_map<std::string, Value>&params){
+ using namespace graph::query::logical;
+ using namespace graph::query::expressions;
+ using L=LogicalOpType;
+ if(plan.mutatesData||plan.mutatesSchema||!plan.optimizable||!plan.cacheable)return false;
+ auto *op=plan.root.get();
+ auto step=[&](L type){
+ if(!op||op->getType()!=type)return false;
+ auto kids=op->getChildren();if(kids.size()!=1)return false;op=kids.front();return true;};
+ if(op&&op->getType()==L::LOP_PROJECT&&!step(L::LOP_PROJECT))return false;
+ if(!step(L::LOP_AGGREGATE))return false;
+ auto *f=dynamic_cast<const LogicalFilter*>(op);
+ if(!f||!step(L::LOP_FILTER))return false;
+ auto *b=dynamic_cast<const BinaryOpExpression*>(f->getPredicateRaw());
+ if(!b||b->getOperator()!=BinaryOperatorType::BOP_GREATER_EQUAL||b->getLeft()->getExpressionType()!=ExpressionType::PROPERTY_ACCESS)return false;
+ auto *key=dynamic_cast<const ParameterExpression*>(b->getRight());
+ if(!key)return false;
+ auto it=params.find(key->getParameterName());
+ if(it==params.end()||!std::holds_alternative<int64_t>(it->second))return false;
+ auto *tr=dynamic_cast<const LogicalTraversal*>(op);
+ return tr&&tr->getDirection()=="out"&&step(L::LOP_TRAVERSAL)&&op&&op->getType()==L::LOP_NODE_SCAN;
+}
+Result Transaction::execute(const std::string &cypher) const { return execute(cypher, {}); }
 
 	Result Transaction::execute(const std::string &cypher, const std::unordered_map<std::string, Value> &params) const {
 		if (!impl_ || !impl_->isActive()) {
@@ -1219,10 +1291,65 @@ namespace zyx {
 				ctx.execMode = graph::query::ExecMode::EM_READ_ONLY;
 			}
 			auto queryEngine = impl_->dbImpl_->db_.getQueryEngine();
-			auto plan = queryEngine->buildPlan(cypher);
-			graph::query::QueryResult internalRes = queryEngine->executePlanWithLogicalTransactionOverlay(
+			auto plan = impl_->membership && impl_->membership->singleSlot ?
+                queryEngine->buildMemberPlan(cypher,ctx) : queryEngine->buildPlan(cypher);
+            const bool use=impl_->membership&&canUseMembership(plan,params);
+            if(!use&&impl_->membership&&impl_->membership->singleSlot)ctx.resource_account.reset();
+            pintrial::Scope activation(use?
+                dynamic_cast<pintrial::Provider*>(&impl_->logical_txn_->readSnapshot()):nullptr,impl_->membership.get());
+            graph::query::QueryResult internalRes = queryEngine->executePlanWithLogicalTransactionOverlay(
 					std::move(plan), ctx, *impl_->logical_overlay_, *impl_->logical_overlay_,
 					impl_->logical_projection_catalog_.get());
+
+			auto end = std::chrono::high_resolution_clock::now();
+			std::chrono::duration<double, std::milli> elapsed = end - start;
+			internalRes.setDuration(elapsed.count());
+
+			Result res;
+			res.impl_ = std::make_unique<ResultImpl>(std::move(internalRes));
+			return res;
+		} catch (const std::exception &e) {
+			Result res;
+			res.impl_ = std::make_unique<ResultImpl>(graph::query::QueryResult());
+			res.impl_->error_msg = e.what();
+			return res;
+		} catch (...) {
+			Result res;
+			res.impl_ = std::make_unique<ResultImpl>(graph::query::QueryResult());
+			res.impl_->error_msg = "Unknown error";
+			return res;
+		}
+	}
+
+	Result Transaction::executeAnalytical(const std::string &cypher, const std::unordered_map<std::string, Value> &params, const AnalysisReadOptions &options) const {
+		if (!impl_ || !impl_->isActive()) {
+			Result res;
+			res.impl_ = std::make_unique<ResultImpl>(graph::query::QueryResult());
+			res.impl_->error_msg = "Transaction is not active";
+			return res;
+		}
+
+		try {
+			auto start = std::chrono::high_resolution_clock::now();
+
+			if (!impl_->isReadOnly())throw std::invalid_argument("local analysis requires a read-only transaction");
+            if (!options.maxMaterializedBytes) throw std::invalid_argument("query cap must be positive");
+            auto ctx = toQueryContext(params);
+            auto backend = std::dynamic_pointer_cast<graph::storage::LogicalGraphReadBackend>(impl_->dbImpl_->db_.getStorageBackend());
+            if (!backend || !backend->queryResourceDomain())
+                throw std::logic_error("analysis requires a logical read backend with a query resource domain");
+            ctx.resource_account = std::make_shared<graph::query::execution::detail::ResourceAccount>(
+                backend->queryResourceDomain(), graph::query::execution::detail::ResourceClass::RCK_QUERY,
+                options.maxMaterializedBytes);
+            // Propagate read-only mode from internal transaction
+			if (impl_->isReadOnly()) {
+				ctx.execMode = graph::query::ExecMode::EM_READ_ONLY;
+			}
+			auto queryEngine = impl_->dbImpl_->db_.getQueryEngine();
+			auto plan = queryEngine->buildPlan(cypher);
+			graph::query::QueryResult internalRes = queryEngine->executeAnalyticalTransactionOverlay(
+					std::move(plan), ctx, *impl_->logical_overlay_, *impl_->logical_overlay_,
+					impl_->logical_projection_catalog_.get(), options.stop);
 
 			auto end = std::chrono::high_resolution_clock::now();
 			std::chrono::duration<double, std::milli> elapsed = end - start;
