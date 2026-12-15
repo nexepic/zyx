@@ -138,3 +138,55 @@ TEST_F(RelocatableStorageBackendTest, BoundCsvUriAndFieldsUseOwningResultsAndThe
 	ASSERT_EQ(result.rowCount(), 1U); EXPECT_EQ(result.getRows().front().at("total").toString(), "13");
 	database.close(); EXPECT_EQ(result.getRows().front().at("total").toString(), "13");
 }
+
+#if defined(ZYX_ENABLE_STORAGE_TEST_HOOKS)
+namespace graph::query::execution {
+extern thread_local size_t *test_null_scan_rows;
+}
+
+TEST_F(RelocatableStorageBackendTest, NullOnlyStringEqualityUsesOnlyAuthenticatedEmptyBatches) {
+    using graph::query::execution::test_null_scan_rows;
+    ASSERT_EQ(test_null_scan_rows, nullptr);
+    materializeNativeDatabase();
+    zyx::Database database(data_path_.string());
+    database.open();
+    auto write = database.beginBulkTransaction();
+    std::vector<std::unordered_map<std::string, zyx::Value>> nodes(1025);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        nodes[i]["k"] = static_cast<int64_t>(i);
+        nodes[i]["dense"] = std::string("other");
+    }
+    nodes[511]["lookup"] = std::string("hit");
+    nodes.back()["lookup"] = std::string("hit");
+    ASSERT_EQ(write.createNodes("N", nodes).size(), nodes.size());
+    write.commit();
+    auto tx = database.beginReadOnlyTransaction();
+    const std::string query = "MATCH (a:N {lookup:$key}) RETURN a.k ORDER BY a.k";
+    const std::unordered_map<std::string, zyx::Value> params{{"key", std::string("hit")}};
+    auto verify = [&] {
+        auto result = tx.execute(query, params);
+        ASSERT_TRUE(result.isSuccess()) << result.getError();
+        for (int64_t expected : {511, 1024}) {
+            ASSERT_TRUE(result.hasNext());
+            result.next();
+            EXPECT_EQ(std::get<int64_t>(result.get(0)), expected);
+        }
+        EXPECT_FALSE(result.hasNext());
+    };
+    verify();
+    size_t rows = 0;
+    struct Reset {
+        ~Reset() { graph::query::execution::test_null_scan_rows = nullptr; }
+    } reset;
+    test_null_scan_rows = &rows;
+    verify();
+    EXPECT_EQ(rows, 512U);
+    rows = 0;
+    auto dense = tx.execute("MATCH (a:N {dense:$key}) RETURN a.k", params);
+    ASSERT_TRUE(dense.isSuccess()) << dense.getError();
+    EXPECT_FALSE(dense.hasNext());
+    EXPECT_EQ(rows, 0U);
+    EXPECT_FALSE(tx.execute(query).isSuccess());
+    EXPECT_EQ(rows, 0U);
+}
+#endif

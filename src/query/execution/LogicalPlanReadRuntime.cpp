@@ -125,6 +125,8 @@
 
 namespace graph::query::execution {
 #if defined(ZYX_ENABLE_STORAGE_TEST_HOOKS)
+    // Only the owning test thread can opt in. No production dispatch.
+    thread_local size_t *test_null_scan_rows = nullptr;
     thread_local bool test_disable_streaming_count = false;
     thread_local bool test_enable_streaming_count = false;
     thread_local bool test_enable_borrowed_group_key = false;
