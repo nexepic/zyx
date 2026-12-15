@@ -85,8 +85,9 @@ namespace graph::storage {
 			admitCapacity(result.edge_ids.capacity());
 		};
 		{
-			BTreeIndex::RangeCursor cursor = index_.openRangeCursor(
-				snapshot, lowerBound, maximumEntries + 1U, BufferPoolReadHint::BPRH_NORMAL);
+			InitialKeyWindow window{lowerBound,std::span<const std::byte>(lowerBound).first(RSS_GLOBAL_ADJACENCY_KEY_BYTES-sizeof(uint64_t))};
+            BTreeIndex::RangeCursor cursor = index_.openInitial(
+				snapshot, lowerBound, maximumEntries + 1U, BufferPoolReadHint::BPRH_NORMAL,false,nullptr,&window);
 		while (const auto entry = cursor.next(admitBoundary)) {
 			if (entry->value_or_child != 0U) {
 				throw FormatException(FormatError::FERR_INVALID_STATE,
@@ -145,9 +146,11 @@ namespace graph::storage {
 			const std::function<void(size_t)> &admission_;
 			const size_t &bytes_;
 		} checkpoint(boundaryKeyAdmission, boundaryBytes);
-		BTreeIndex::RangeCursor cursor = index_.openRangeCursor(snapshot, lowerBound,
+		const auto last=AdjacencyKeyCodec::lowerBoundFixed(direction,nodeIds.back());
+        InitialKeyWindow window{lowerBound,std::span<const std::byte>(last).first(RSS_GLOBAL_ADJACENCY_KEY_BYTES-sizeof(uint64_t))};
+        BTreeIndex::RangeCursor cursor = index_.openInitial(snapshot, lowerBound,
 			maximumEntries, BufferPoolReadHint::BPRH_SEQUENTIAL, false,
-			boundaryKeyAdmission ? &checkpoint : nullptr);
+			boundaryKeyAdmission ? &checkpoint : nullptr,&window);
 		size_t scanned = 0U;
 		size_t matched = 0U;
 		for (;;) {

@@ -301,3 +301,28 @@ TEST_F(CppApiTest, CreateAndMatchInTraversal_FullParamPipeline) {
 	EXPECT_DOUBLE_EQ(std::get<double>(res.get("score")), 9.5);
 	EXPECT_FALSE(res.hasNext());
 }
+
+TEST_F(CppApiTest, InParameterUsesCurrentStatementKeysAndPreservesNullShortCircuit) {
+    const std::string query = "RETURN $value IN $keys AS found";
+    auto keys = std::make_shared<zyx::ValueList>();
+    keys->elements = {int64_t{7}, zyx::Value{}, int64_t{7}};
+    auto tx = db->beginReadOnlyTransaction();
+    const auto check = [&](const auto &params, const zyx::Value &expected) {
+        auto result = tx.execute(query, params);
+        ASSERT_TRUE(result.isSuccess()) << result.getError();
+        ASSERT_TRUE(result.hasNext());
+        result.next();
+        EXPECT_EQ(result.get(0), expected);
+        EXPECT_FALSE(result.hasNext());
+    };
+    using Params = std::unordered_map<std::string, zyx::Value>;
+    check(Params{{"value", int64_t{7}}, {"keys", keys}}, true);
+    check(Params{{"value", zyx::Value{}}}, zyx::Value{});
+    EXPECT_FALSE(tx.execute(query, Params{{"value", int64_t{7}}}).isSuccess());
+    check(Params{{"value", int64_t{9}}, {"keys", keys}}, zyx::Value{});
+    keys->elements = {int64_t{9}};
+    check(Params{{"value", int64_t{7}}, {"keys", keys}}, false);
+    keys->elements = {int64_t{7}};
+    check(Params{{"value", int64_t{7}}, {"keys", keys}}, true);
+    tx.commit();
+}

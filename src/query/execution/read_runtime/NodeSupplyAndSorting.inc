@@ -665,7 +665,27 @@
 							}
 						}
 						std::optional<detail::BoundNodeScanBatch> scanBatch;
-						if (selection && state.shared.bound_program) {
+#if defined(ZYX_ENABLE_STORAGE_TEST_HOOKS)
+                        // Reuse the already validated source matrix for all-NULL string equality.
+                        // The normal column filter handles NULL rejection without an entity envelope.
+                        const bool nullOnly = test_null_scan_rows && selection && state.shared.bound_program && columnParts.allNull &&
+                            !columnReceiver && columns.size() == 1 && parameterPredicates.size() == 1 &&
+                            parameterPredicates.front().second.getType() == PropertyType::STRING &&
+                            scan.getPropertyPredicates().empty() && scan.getRangePredicates().empty() &&
+                            !scan.getCompositeEquality();
+                        if (nullOnly) {
+                            state.shared.bound_program->validateSnapshot(state.shared.snapshot);
+                            uint64_t previous = 0;
+                            for (auto id : nodeIds) {
+                                checkGuardNow(state);
+                                if (id == 0 || id <= previous)
+                                    throw std::invalid_argument("scan batch requires ordered unique Node IDs");
+                                previous = id;
+                            }
+                            *test_null_scan_rows += nodeIds.size();
+                        } else
+#endif
+                        if (selection && state.shared.bound_program) {
 							try {
 								scanBatch.emplace(*state.shared.bound_program, state.shared.snapshot, propertyKeys, columns, nodeIds,
 									state.shared.materialized_budget, [&] { checkGuardNow(state); });

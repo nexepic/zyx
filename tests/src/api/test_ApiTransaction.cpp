@@ -723,3 +723,34 @@ TEST_F(CppApiTest, AuthorityWriteSelectionUsesBatchesAndFallsBackAfterStaging) {
     db->open();
     verifyRows();
 }
+
+TEST_F(CppApiTest, AnalyticalTwoHopCountsParallelPathsInTheTransactionSnapshot) {
+	auto writer = db->beginTransaction();
+	auto root = writer.createNode("Root", {});
+	auto mid = writer.createNode("Mid", {});
+	auto dest = writer.createNode("Dest", {{"id", int64_t{7}}});
+	writer.createEdge(root, mid, "FIRST", {});
+	writer.createEdge(mid, dest, "SECOND", {{"seq", int64_t{1}}});
+	writer.commit();
+
+	const std::string query = "MATCH (a:Root)-[x:FIRST]->(b:Mid)-[y:SECOND]->(c:Dest) "
+		"WHERE y.seq >= $lo RETURN c.id AS dest, count(*) AS n ORDER BY dest";
+	auto check = [](zyx::Result result, int64_t expected) {
+		ASSERT_TRUE(result.isSuccess()) << result.getError();
+		ASSERT_TRUE(result.hasNext());
+		result.next();
+		EXPECT_EQ(std::get<int64_t>(result.get("dest")), 7);
+		EXPECT_EQ(std::get<int64_t>(result.get("n")), expected);
+		EXPECT_FALSE(result.hasNext());
+	};
+	auto old = db->beginReadOnlyTransaction();
+	check(old.execute(query, {{"lo", int64_t{0}}}), 1);
+	auto update = db->beginTransaction();
+	update.createEdge(root, mid, "FIRST", {});
+	update.commit();
+	check(old.executeAnalytical(query, {{"lo", int64_t{0}}}, {64U << 20}), 1);
+	auto fresh = db->beginReadOnlyTransaction();
+	check(fresh.executeAnalytical(query, {{"lo", int64_t{0}}}, {64U << 20}), 2);
+	check(fresh.execute(query, {{"lo", int64_t{0}}}), 2);
+	check(fresh.executeAnalytical(query + " LIMIT 1", {{"lo", int64_t{0}}}, {64U << 20}), 2);
+}

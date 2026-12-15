@@ -1,3 +1,4 @@
+#include <stop_token>
 /**
  * @file LogicalPlanReadRuntime.hpp
  * @brief Streaming logical-plan runtime over the format-independent graph reader.
@@ -165,6 +166,15 @@ namespace graph::query::execution {
 		[[nodiscard]] query::QueryResult executeToQueryResult(const logical::LogicalOperator &root,
 															  const LogicalPlanReadRuntimeBounds &bounds,
 															  const QueryContext &context) const;
+[[nodiscard]] query::QueryResult executeAnalyticalResult(const logical::LogicalOperator &root,
+															  const LogicalPlanReadRuntimeBounds &bounds,
+															  const QueryContext &context, std::stop_token stop) const;
+private:
+[[nodiscard]] query::QueryResult executeResult(const logical::LogicalOperator &root,
+															  const LogicalPlanReadRuntimeBounds &bounds,
+															  const QueryContext &context, const std::stop_token *analysis) const;
+public:
+
 		// Evaluates one expression against an already-pinned logical row. Write
 		// planning uses this narrow entry point so read and write paths share
 		// Property access, parameter, arithmetic, and null semantics.

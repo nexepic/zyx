@@ -138,9 +138,14 @@
 		// A task borrows query resources; scoped input/column views never become
 		// query-global state. Parallel scheduling requires shared work admission
 		// and explicit statistics merging before multiple tasks can run together.
-		struct ExecutionState {
+		struct TrialJoin;
+        struct ExecutionState {
 			ExecutionSharedState &shared;
 			ExecutionTaskState task;
+            const logical::LogicalAggregate *trialAggregate=nullptr;
+            TrialJoin *trial=nullptr;
+            bool rootSeen=false;
+            const std::stop_token *analysis=nullptr;
 		};
 
         // Installed only while a prefetch batch retains the fully reconciled row.
@@ -670,7 +675,11 @@
 			state.shared.final_result_bytes = nextBytes;
 		}
 
-        struct PropertyColumnByteParts { size_t outer = 0U, inner = 0U, keys = 0U, cells = 0U; };
+        struct PropertyColumnByteParts { size_t outer = 0U, inner = 0U, keys = 0U, cells = 0U;
+#if defined(ZYX_ENABLE_STORAGE_TEST_HOOKS)
+            bool allNull = true;
+#endif
+        };
 		[[nodiscard]] size_t propertyColumnBytes(const std::vector<std::vector<PropertyValue>> &columns,
 												 std::span<const std::string_view> keys, const char *message, const QueryContext *context,
                 PropertyColumnByteParts *parts = nullptr) {
@@ -689,6 +698,10 @@
                     const auto cell = detail::retainedPropertyValueBytes(value, [&] { if (context != nullptr) context->checkGuardNow(); });
 					bytes = checkedSizeAdd(bytes, cell, message);
                     measured.cells = checkedSizeAdd(measured.cells, cell, message);
+#if defined(ZYX_ENABLE_STORAGE_TEST_HOOKS)
+                    if (parts && test_null_scan_rows && measured.allNull)
+                        measured.allNull = value.getType() == PropertyType::NULL_TYPE;
+#endif
 				}
 			}
             if (parts) *parts = measured;
@@ -735,6 +748,7 @@
 			if (state.shared.context != nullptr) {
 				state.shared.context->checkGuard();
 			}
+
 		}
 
 		// Copy/accounting helpers already bound work between checkpoints. Do not

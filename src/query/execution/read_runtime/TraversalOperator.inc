@@ -9,7 +9,7 @@
 						direct.has_value()) {
 						return *direct;
 					}
-					return visitOperator(requireOnlyChild(traversal), state, [&](LogicalPlanReadRow row) {
+					const auto expand = [&](LogicalPlanReadRow row) {
 						const LogicalPlanReadValue &sourceBinding = requireBinding(row, traversal.getSourceVar());
 						// The child scan has already validated source predicates. Traversal only
 						// needs the stable identity, so retain deferred native references.
@@ -1041,4 +1041,31 @@
 							return visitDirection(storage::LogicalGraphReadDirection::LGRD_INCOMING);
 						}
 						return true;
-					});
+                    };
+                    if (auto *join=state.trial; join && &join->outer==&traversal) {
+                        bool complete=visitOperator(requireOnlyChild(traversal),state,[&](LogicalPlanReadRow r){
+                            checkGuardNow(state);
+                            auto id=nodeBindingId(requireBinding(r,traversal.getSourceVar()),state);
+                            auto [it,fresh]=join->weights.try_emplace(id,0U);
+                            if(fresh) join->order.push_back(id);
+                            it->second=checkedSizeAdd(it->second,1U,"middle multiplicity overflow");
+                            ++join->first;return true;
+                        });
+                        if(!complete)return false;
+                        for(auto id:join->order){
+                            checkGuardNow(state);
+                            MaterializedByteReservation hold(&state.shared.materialized_budget);
+                            const auto &alias=traversal.getSourceVar();
+                            const auto logical=checkedSizeAdd(alias.size(),sizeof(LogicalPlanReadValue)+sizeof(storage::EntityRef),"analysis row logical size overflow");
+                            const auto retained=checkedSizeAdd(detail::executionBindingNodeBytes<decltype(LogicalPlanReadRow::values)>(),utils::detail::standardFreshStringHeapUpper(alias.size()),"analysis row owned size overflow");
+                            hold.set(checkedSizeAdd(sizeof(LogicalPlanReadRow),std::max(logical,retained),"analysis row size overflow"));
+                            LogicalPlanReadRow r;
+                            r.values.emplace(alias,storage::EntityRef{id,false,0U,0U,0U});
+                            const auto actual=logicalReadRowBytes(r,state.shared.context);
+                            if(actual>hold.bytes())throw std::logic_error("analysis representative estimate mismatch");
+                            hold.set(actual);
+                            if(!expand(std::move(r)))return false;
+                        }
+                        return true;
+                    }
+                    return visitOperator(requireOnlyChild(traversal),state,expand);
