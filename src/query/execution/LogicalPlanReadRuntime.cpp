@@ -298,7 +298,9 @@ namespace graph::query::execution {
 			ExecutionState state{shared, {}};
             state.analysis = analysis;
 
-            if(context && allowCrossRowEntityBatches && !mutationSelection && std::getenv("ZYX_FIRST_TRIAL")){
+            // An explicit analysis call has its own parent account and stop token.
+            // Preserve its existing operator and admission order, including on warm pins.
+            if(!analysis && context && allowCrossRowEntityBatches && !mutationSelection && std::getenv("ZYX_FIRST_TRIAL")){
                 const auto* top=&root;
                 if(top->getType()==logical::LogicalOpType::LOP_PROJECT)top=&requireOnlyChild(*top);
                 if(top->getType()==logical::LogicalOpType::LOP_AGGREGATE)shared.trialAggregate=top;
