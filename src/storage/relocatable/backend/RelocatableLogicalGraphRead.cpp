@@ -1,3 +1,4 @@
+#include "storage/PinnedEntityBounds.hpp"
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 #include "graph/storage/LogicalGraphJointPropertyRead.hpp"
 #include "graph/storage/relocatable/property/BudgetedPresenceScope.hpp"
@@ -46,7 +47,7 @@ namespace graph::storage {
 		}
 	} // namespace
 
-	class RelocatableLogicalGraphReadSnapshot final : public LogicalGraphVectorSearchSnapshot, public LogicalGraphNodeScanProvider, public LogicalQueryScratchProvider,
+	class RelocatableLogicalGraphReadSnapshot final : public LogicalGraphVectorSearchSnapshot, public PinnedEntityBoundsProvider, public LogicalQueryScratchProvider,
             public AdmittedNodeLabelRead,
 #if defined(ZYX_ENABLE_STORAGE_TEST_HOOKS) || (defined(ZYX_EXPERIMENTAL_BUDGETED_PRESENCE) && ZYX_EXPERIMENTAL_BUDGETED_PRESENCE)
             public LogicalGraphBudgetedNonNullProvider,
@@ -59,6 +60,11 @@ namespace graph::storage {
 			backend_(backend), native_reads_(nativeReads), snapshot_(backend.openSnapshot()), read_session_(std::move(memory), utils::OwnedAllocationScope::owner()) {
                 if (const auto *root = backend_.verifiedScanRoot(snapshot_.metadataSnapshot())) scan_root_.emplace(*root);
             }
+
+        std::optional<EntityIdCeilings> pinnedEntityBounds() const override {
+            const auto &s = snapshot_.superblock();
+            return EntityIdCeilings{s.next_logical_node_id, s.next_logical_edge_id};
+        }
 
         void enableCoveredControl(uint64_t indexId, size_t maximumEdges, size_t maximumMetadataPages,
             std::shared_ptr<std::pmr::memory_resource> memory, const CancellationCheckpoint *cancellation) {

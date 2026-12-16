@@ -61,6 +61,7 @@ void QueryGuard::checkSlow() {
 			throw QueryMemoryExceededException(memoryLimitMb_, baselineResidentBytes_, currentBytes);
 		}
 	}
+    if (stop_.stop_requested()) throw std::system_error(std::make_error_code(std::errc::operation_canceled));
 }
 
 void QueryGuard::checkNow() { checkSlow(); }

@@ -301,3 +301,201 @@ TEST_F(CppApiTest, CreateAndMatchInTraversal_FullParamPipeline) {
 	EXPECT_DOUBLE_EQ(std::get<double>(res.get("score")), 9.5);
 	EXPECT_FALSE(res.hasNext());
 }
+
+TEST_F(CppApiTest, InParameterUsesCurrentStatementKeysAndPreservesNullShortCircuit) {
+    const std::string query = "RETURN $value IN $keys AS found";
+    auto keys = std::make_shared<zyx::ValueList>();
+    keys->elements = {int64_t{7}, zyx::Value{}, int64_t{7}};
+    auto tx = db->beginReadOnlyTransaction();
+    const auto check = [&](const auto &params, const zyx::Value &expected) {
+        auto result = tx.execute(query, params);
+        ASSERT_TRUE(result.isSuccess()) << result.getError();
+        ASSERT_TRUE(result.hasNext());
+        result.next();
+        EXPECT_EQ(result.get(0), expected);
+        EXPECT_FALSE(result.hasNext());
+    };
+    using Params = std::unordered_map<std::string, zyx::Value>;
+    check(Params{{"value", int64_t{7}}, {"keys", keys}}, true);
+    check(Params{{"value", zyx::Value{}}}, zyx::Value{});
+    EXPECT_FALSE(tx.execute(query, Params{{"value", int64_t{7}}}).isSuccess());
+    check(Params{{"value", int64_t{9}}, {"keys", keys}}, zyx::Value{});
+    keys->elements = {int64_t{9}};
+    check(Params{{"value", int64_t{7}}, {"keys", keys}}, false);
+    keys->elements = {int64_t{7}};
+    check(Params{{"value", int64_t{7}}, {"keys", keys}}, true);
+    tx.commit();
+}
+
+#include "graph/debug/PerfTrace.hpp"
+#include <cstdlib>
+
+namespace {
+class ScopedFirstTrial {
+    static constexpr const char* key = "ZYX_FIRST_TRIAL";
+    const char* initial = std::getenv(key);
+    const bool present = initial != nullptr;
+    const std::string previous = present ? initial : "";
+
+    static int set(const char* value) {
+#ifdef _WIN32
+        return _putenv_s(key, value ? value : "");
+#else
+        return value ? setenv(key, value, 1) : unsetenv(key);
+#endif
+    }
+public:
+    explicit ScopedFirstTrial(bool enable) { EXPECT_EQ(set(enable ? "1" : nullptr), 0); }
+    ~ScopedFirstTrial() { EXPECT_EQ(set(present ? previous.c_str() : nullptr), 0); }
+};
+}
+
+TEST_F(CppApiTest, FirstBatchMixedDomainAndFallback) {
+    auto w = db->beginTransaction();
+    auto a = w.createNode("N", {}), b = w.createNode("N", {});
+    for (int i = 0; i < 1234; ++i) {
+        std::unordered_map<std::string, zyx::Value> fields;
+        if (i % 9) fields["i"] = int64_t(i);
+        if (i == 670) fields["i"] = 2000.5;
+        (void)w.createEdge(a, i % 7 ? b : a, "E", fields);
+    }
+    w.commit();
+    using T = graph::debug::PerfTrace;
+    struct Counts { int64_t scalar = 0, generic = 0; } counts;
+    struct Restore { bool old; ~Restore() { T::setValueCollectionEnabled(old); } } restore{T::areValuesEnabled()};
+    T::setValueCollectionEnabled(true);
+    T::ScopedObserver observer(&counts, [](void* p, std::string_view key, int64_t n, bool duration) noexcept {
+        if (duration) return;
+        auto& seen = *static_cast<Counts*>(p);
+        if (key == "typed.scalar.rows") seen.scalar += n;
+        if (key == "typed.generic.rows") seen.generic += n;
+    });
+    ScopedFirstTrial trial(true);
+    auto tx = db->beginReadOnlyTransaction();
+    const std::string query = "MATCH ()-[e:E]->() WHERE e.i >= $lo RETURN count(*) AS n,max(e.i) AS last";
+    auto r = tx.execute(query, {{"lo", int64_t{1}}});
+    ASSERT_TRUE(r.isSuccess()) << r.getError();
+    ASSERT_TRUE(r.hasNext());
+    r.next();
+    EXPECT_EQ(std::get<int64_t>(r.get(0)), 1096);
+    EXPECT_EQ(std::get<double>(r.get(1)), 2000.5);
+    EXPECT_FALSE(r.hasNext());
+    EXPECT_GT(counts.scalar, 0);
+    EXPECT_GT(counts.generic, 0);
+    EXPECT_EQ(counts.scalar + counts.generic, 1234);
+    counts = {};
+    EXPECT_FALSE(tx.execute(query).isSuccess());
+    auto one = tx.execute("MATCH ()-[e:E]->() RETURN id(e) LIMIT 1");
+    ASSERT_TRUE(one.isSuccess()) << one.getError();
+    ASSERT_TRUE(one.hasNext());
+    one.next();
+    EXPECT_FALSE(one.hasNext());
+    EXPECT_EQ(counts.scalar + counts.generic, 0);
+}
+
+TEST_F(CppApiTest, FirstBatchReadPinAndAdmission) {
+    using Trace = graph::debug::PerfTrace;
+    struct Restore {
+        bool old = Trace::areValuesEnabled();
+        ~Restore() { Trace::setValueCollectionEnabled(old); }
+    } restore;
+    Trace::setValueCollectionEnabled(true);
+    int64_t rows = 0;
+    Trace::ScopedObserver observer(&rows, [](void* p, std::string_view key, int64_t n, bool duration) noexcept {
+        if (!duration && (key == "typed.scalar.rows" || key == "typed.generic.rows"))
+            *static_cast<int64_t*>(p) += n;
+    });
+    auto w = db->beginTransaction();
+    auto a = w.createNode("N", {{"k", int64_t{1}}});
+    auto b = w.createNode("N", {{"k", int64_t{2}}});
+    for (int64_t i : {2, 2, 3}) (void)w.createEdge(a, b, "E", {{"i", i}});
+    (void)w.createEdge(a, a, "E", {{"i", int64_t{1}}});
+    w.commit();
+    auto old = db->beginReadOnlyTransaction();
+    const std::string query = "MATCH ()-[e:E]->() WHERE e.i >= $lo RETURN count(*) AS n,max(e.i) AS last";
+    const std::unordered_map<std::string, zyx::Value> params{{"lo", int64_t{1}}};
+    auto check = [&](zyx::Result r, int64_t count, int64_t last, int64_t routed) {
+        ASSERT_TRUE(r.isSuccess()) << r.getError();
+        ASSERT_TRUE(r.hasNext());
+        r.next();
+        EXPECT_EQ(std::get<int64_t>(r.get(0)), count);
+        EXPECT_EQ(std::get<int64_t>(r.get(1)), last);
+        EXPECT_FALSE(r.hasNext());
+        EXPECT_EQ(rows, routed);
+        rows = 0;
+    };
+    auto fallback = [&] {
+        auto r = old.execute(query, {{"lo", 1.0}});
+        ASSERT_TRUE(r.isSuccess()) << r.getError();
+        ASSERT_TRUE(r.hasNext());
+        r.next();
+        EXPECT_EQ(std::get<int64_t>(r.get(0)), 0);
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(r.get(1)));
+        EXPECT_FALSE(r.hasNext());
+        EXPECT_EQ(rows, 0);
+    };
+    std::string missing, denied, bound;
+    {
+        ScopedFirstTrial off(false);
+        check(old.execute(query, params), 4, 3, 0);
+        fallback();
+        auto tight = old.executeAnalytical(query, params, {1024});
+        ASSERT_FALSE(tight.isSuccess());
+        bound = tight.getError();
+        auto err = old.execute(query);
+        ASSERT_FALSE(err.isSuccess());
+        missing = err.getError();
+        auto limited = old.executeAnalytical(query, {}, {1024});
+        ASSERT_FALSE(limited.isSuccess());
+        denied = limited.getError();
+    }
+    ScopedFirstTrial on(true);
+    check(old.execute(query, params), 4, 3, 4);
+    check(old.executeAnalytical(query, params, {160U << 10}), 4, 3, 0);
+    auto tight = old.executeAnalytical(query, params, {1024});
+    ASSERT_FALSE(tight.isSuccess());
+    EXPECT_EQ(tight.getError(), bound);
+    {
+        ScopedFirstTrial off(false);
+        auto repeated = old.executeAnalytical(query, params, {1024});
+        ASSERT_FALSE(repeated.isSuccess());
+        EXPECT_EQ(repeated.getError(), tight.getError());
+        EXPECT_EQ(repeated.getError(), bound);
+    }
+    fallback();
+    auto err = old.execute(query);
+    ASSERT_FALSE(err.isSuccess());
+    EXPECT_EQ(err.getError(), missing);
+    auto limited = old.executeAnalytical(query, {}, {1024});
+    ASSERT_FALSE(limited.isSuccess());
+    EXPECT_EQ(limited.getError(), denied);
+    EXPECT_EQ(rows, 0);
+    auto writer = db->beginTransaction();
+    auto remove = writer.execute("MATCH (n:N {k:2}) DETACH DELETE n");
+    ASSERT_TRUE(remove.isSuccess()) << remove.getError();
+    writer.commit();
+    check(old.execute(query, params), 4, 3, 4);
+    auto fresh = db->beginReadOnlyTransaction();
+    check(fresh.execute(query, params), 1, 1, 1);
+}
+
+TEST_F(CppApiTest, FirstBatchTightAdmissionFirstError) {
+    auto w = db->beginTransaction();
+    auto a = w.createNode("N", {}), b = w.createNode("N", {});
+    for (int64_t i : {2, 2, 3}) (void)w.createEdge(a, b, "E", {{"i", i}});
+    (void)w.createEdge(a, a, "E", {{"i", int64_t{1}}});
+    w.commit();
+    auto run = [&](bool enabled) {
+        ScopedFirstTrial trial(enabled);
+        auto tx = db->beginReadOnlyTransaction();
+        auto r = tx.executeAnalytical(
+            "MATCH ()-[e:E]->() WHERE e.i >= $lo RETURN count(*) AS n,max(e.i) AS last",
+            {{"lo", int64_t{1}}}, {1024});
+        EXPECT_FALSE(r.isSuccess());
+        return r.getError();
+    };
+    const auto ordinary = run(false);
+    EXPECT_EQ(run(true), ordinary);
+    const auto enabledFirst = run(true);
+    EXPECT_EQ(enabledFirst, run(false));
+}

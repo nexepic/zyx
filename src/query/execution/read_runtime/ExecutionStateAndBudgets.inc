@@ -106,6 +106,7 @@
 			utils::AdmissionPmrUnorderedMap<uint64_t, storage::LogicalGraphEdge> edge_cache{&entity_cache_memory};
 			size_t materialized_cache_bytes = 0U;
 			std::optional<detail::BoundExecutionProgram> bound_program{};
+const logical::LogicalOperator *trialAggregate=nullptr;
 		};
 
         struct BorrowedPatternNode {
@@ -138,9 +139,14 @@
 		// A task borrows query resources; scoped input/column views never become
 		// query-global state. Parallel scheduling requires shared work admission
 		// and explicit statistics merging before multiple tasks can run together.
-		struct ExecutionState {
+		struct TrialJoin;
+        struct ExecutionState {
 			ExecutionSharedState &shared;
 			ExecutionTaskState task;
+            const logical::LogicalAggregate *trialAggregate=nullptr;
+            TrialJoin *trial=nullptr;
+            bool rootSeen=false;
+            const std::stop_token *analysis=nullptr;
 		};
 
         // Installed only while a prefetch batch retains the fully reconciled row.
@@ -735,6 +741,7 @@
 			if (state.shared.context != nullptr) {
 				state.shared.context->checkGuard();
 			}
+
 		}
 
 		// Copy/accounting helpers already bound work between checkpoints. Do not

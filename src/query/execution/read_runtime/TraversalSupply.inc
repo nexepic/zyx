@@ -2098,7 +2098,7 @@
 
 		[[nodiscard]] std::optional<bool> tryVisitDirectTraversal(
 				const logical::LogicalTraversal &traversal, ExecutionState &state, const InternalVisitor &visitor,
-				const std::vector<std::pair<std::string, PropertyValue>> *additionalEdgeProperties = nullptr) {
+				const std::vector<std::pair<std::string, PropertyValue>> *additionalEdgeProperties = nullptr, const std::function<bool(const storage::EntityRef&)> *typedSink=nullptr) {
 			if (!state.shared.allow_deferred_entity_refs || !state.shared.snapshot.supportsNativeNodeRefScans() ||
 				!state.shared.snapshot.supportsNativeEdgeRefScans() ||
 				(traversal.getDirection() != "out" && traversal.getDirection() != "in")) {
@@ -2558,7 +2558,16 @@
 				// Sorted source columns have been destroyed; reordered copies retain their own reservation.
 				selectedPropertyBytes.reset();
 
-				struct TargetCandidate {
+				if(typedSink){
+    selection.forEachSelected([&](size_t i){
+      checkGuard(state);
+      const auto& p=pending[i];const auto& t=p.topology;
+      checkGuard(state);
+      if(continueVisitor)continueVisitor=(*typedSink)({t.edge_id,true,t.source_node_id,t.target_node_id,p.type_token});
+    });
+    pending.clear();return continueVisitor;
+  }
+  struct TargetCandidate {
 					LogicalPlanReadRow row;
 					uint64_t target_id = 0U;
 					size_t property_ordinal = 0U;
