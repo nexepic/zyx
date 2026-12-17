@@ -326,3 +326,26 @@ TEST_F(CppApiTest, InParameterUsesCurrentStatementKeysAndPreservesNullShortCircu
     check(Params{{"value", int64_t{7}}, {"keys", keys}}, true);
     tx.commit();
 }
+
+TEST_F(CppApiTest, InParameterMatchesLastScalarAndFallsBackForText) {
+    const std::string query = "RETURN $value IN $keys AS found";
+    auto keys = std::make_shared<zyx::ValueList>();
+    keys->elements.assign(128, int64_t{0});
+    keys->elements.front() = zyx::Value{};
+    keys->elements[1] = 2.5;
+    keys->elements.back() = true;
+    auto tx = db->beginReadOnlyTransaction();
+    const auto check = [&](zyx::Value value, zyx::Value expected) {
+        auto result = tx.execute(query, {{"value", value}, {"keys", keys}});
+        ASSERT_TRUE(result.isSuccess()) << result.getError();
+        ASSERT_TRUE(result.hasNext());
+        result.next();
+        EXPECT_EQ(result.get(0), expected);
+        EXPECT_FALSE(result.hasNext());
+    };
+    check(true, true);
+    keys->elements.back() = std::string("last");
+    check(std::string("last"), true);
+    check(std::string("absent"), zyx::Value{});
+    tx.commit();
+}
