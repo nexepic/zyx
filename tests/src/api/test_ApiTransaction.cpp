@@ -723,3 +723,42 @@ TEST_F(CppApiTest, AuthorityWriteSelectionUsesBatchesAndFallsBackAfterStaging) {
     db->open();
     verifyRows();
 }
+
+TEST_F(CppApiTest, WritableReopenKeepsCommittedPropertyAcrossPinnedUpdate) {
+    {
+        auto write = db->beginTransaction();
+        ASSERT_GT(write.createNode("ReopenProbe", {{"k", int64_t{8}}, {"g", int64_t{8}}}), 0);
+        ASSERT_GT(write.createNode("ReopenProbe", {{"k", int64_t{9}}, {"g", int64_t{9}}}), 0);
+        write.commit();
+    }
+    db->save();
+    db->close();
+    db->open();
+    const auto check = [](auto &tx, int64_t key, int64_t expected) {
+        auto result = tx.execute("MATCH (n:ReopenProbe {k:$k}) RETURN n.g AS g", {{"k", key}});
+        ASSERT_TRUE(result.isSuccess()) << result.getError();
+        ASSERT_TRUE(result.hasNext());
+        result.next();
+        EXPECT_EQ(std::get<int64_t>(result.get("g")), expected);
+        EXPECT_FALSE(result.hasNext());
+    };
+    {
+        auto old = db->beginReadOnlyTransaction();
+        check(old, 8, 8);
+        auto write = db->beginTransaction();
+        auto result = write.execute("MATCH (n:ReopenProbe {k:$k}) SET n.g = $g",
+                                    {{"k", int64_t{8}}, {"g", int64_t{345}}});
+        ASSERT_TRUE(result.isSuccess()) << result.getError();
+        write.commit();
+        check(old, 8, 8);
+        old.rollback();
+    }
+    db->save();
+    db->close();
+    db = std::make_unique<zyx::Database>(dbPath);
+    db->open();
+    auto current = db->beginReadOnlyTransaction();
+    check(current, 8, 345);
+    check(current, 9, 9);
+    current.rollback();
+}
