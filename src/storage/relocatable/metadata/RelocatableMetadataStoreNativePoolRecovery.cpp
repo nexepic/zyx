@@ -13,6 +13,8 @@
 #include "graph/utils/OwnedHeapReservation.hpp"
 #include "graph/storage/relocatable/metadata/NativeRecoveryOwnerCache.hpp"
 
+#include "RecoveryPageLookup.hpp"
+
 namespace graph::storage {
 void RelocatableMetadataStore::recoverNativePoolFrames(const MetadataWriteGuard &writer, const Superblock &current) {
     const auto require = [](bool valid, const char *message) {
@@ -33,7 +35,12 @@ void RelocatableMetadataStore::recoverNativePoolFrames(const MetadataWriteGuard 
     const auto lookupOwner = [&](const CatalogEntry &pool, uint8_t frame) {
         return validatedOwners.find(pool.segment_id, pool.generation, pool.physical_slot, frame);
     };
-    const auto findPage = [&](PageId id) { return locations_.findPageOptional(current, id); };
+    detail::RecoveryPageLookup cursor{pages_, current, io_->dataMutationEpoch()};
+    const auto lookup = [&](const Superblock &snapshot, PageId id) {
+        if (!cursor.accepts(snapshot, io_->dataMutationEpoch())) return locations_.findPageOptional(snapshot, id);
+        return cursor.find(id);
+    };
+    const auto findPage = [&](PageId id) { return lookup(current, id); };
     const auto findCatalog = [&](SegmentId id) { return catalog_.find(current, id); };
     // Only the two read-only validation passes use this bounded cache. Their
     // Catalog and control records cannot change under this writer. Cleanup below
@@ -68,7 +75,7 @@ void RelocatableMetadataStore::recoverNativePoolFrames(const MetadataWriteGuard 
     };
     const auto visible = [&](PageId id, SegmentId segment, uint16_t frame, Generation generation) {
         return snapshots_.anyActiveSnapshot(writer, [&](const Superblock &snapshot) {
-            const auto route = locations_.findPageOptional(snapshot, id);
+            const auto route = lookup(snapshot, id);
             return route && route->segment_id == segment && route->page_index == frame && route->generation == generation;
         });
     };

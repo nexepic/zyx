@@ -30,6 +30,8 @@
 #include "graph/debug/PerfTrace.hpp"
 #include "graph/utils/ChecksumUtils.hpp"
 
+#include "RecoveryPageLookup.hpp"
+
 namespace graph::storage {
 
 	namespace {
@@ -2308,16 +2310,48 @@ namespace graph::storage {
 		return *entry;
 	}
 
-	std::optional<LocationLeafEntry> LocationDirectory::findOptional(const Superblock &superblock,
-																	 MetadataDirectoryType directoryType,
-																	 uint64_t logicalId) const {
+	static std::optional<LocationLeafEntry> lookupLocation(MetadataPageFile &pages_, const Superblock &superblock,
+			MetadataDirectoryType directoryType, uint64_t logicalId, detail::RecoveryPageLookup *cursor) {
 		SuperblockCodec::validate(superblock);
 		if (logicalId == 0U) {
 			throwLocationDirectoryError(FormatError::FERR_INVALID_STATE, "relocatable location lookup requires an ID");
 		}
+		const uint64_t ordinal = leafOrdinal(logicalId);
+		const auto remember = [&](PhysicalPageRef ref) {
+			if (cursor) {
+				cursor->ordinal = ordinal;
+				cursor->reference = ref;
+				cursor->ready = true;
+			}
+		};
+		// Only an absent route proves a whole ordinal empty. A missing key does not.
+		const auto absent = [&]() -> std::optional<LocationLeafEntry> {
+			remember({});
+			return std::nullopt;
+		};
+		const auto checked = [&](PhysicalPageRef reference) -> std::optional<LocationLeafEntry> {
+			const auto leaf = pages_.readLocationLeafView(reference);
+			if (leaf->directory_type != directoryType) {
+				throwLocationDirectoryError(FormatError::FERR_INVALID_HEADER,
+											"relocatable location leaf has an unexpected directory type");
+			}
+			validateDecodedRoute(leaf, ordinal, superblock);
+			remember(reference);
+			const auto position = std::lower_bound(
+					leaf->entries.begin(), leaf->entries.end(), logicalId,
+					[](const LocationLeafEntry &entry, uint64_t id) { return entry.logical_id < id; });
+			if (position == leaf->entries.end() || position->logical_id != logicalId) {
+				return std::nullopt;
+			}
+			return *position;
+		};
+		if (cursor && cursor->ready && cursor->ordinal == ordinal) {
+			if (!cursor->reference.isValid()) return std::nullopt;
+			return checked(cursor->reference);
+		}
 		const PhysicalPageRef rootReference = rootFor(pages_, superblock, directoryType);
 		if (!rootReference.isValid()) {
-			return std::nullopt;
+			return absent();
 		}
 		// Reuse the root just authenticated above: readRoot would resolve it again.
 		auto node = pages_.readMetadataRadixUnresolvedView(rootReference);
@@ -2327,7 +2361,6 @@ namespace graph::storage {
 		}
 		validateVisible(node->generation, node->committed_lsn, superblock,
 				"relocatable location root is newer than its Superblock");
-		const uint64_t ordinal = leafOrdinal(logicalId);
 		for (;;) {
 			if (node->kind == CatalogRadixPageKind::CRPK_ROOT) {
 				uint64_t quotient = ordinal;
@@ -2335,7 +2368,7 @@ namespace graph::storage {
 				if (quotient != 0U) {
 					// Even an out-of-domain miss must reject a foreign route context.
 					pages_.resolveMetadataRadixChildren(*node, superblock, {}, {});
-					return std::nullopt;
+					return absent();
 				}
 			}
 			const std::array<uint32_t, 1U> indices{CatalogRadixPageCodec::childIndexForLeafOrdinal(ordinal, node->level)};
@@ -2343,22 +2376,10 @@ namespace graph::storage {
 			pages_.resolveMetadataRadixChildren(*node, superblock, indices, references);
 			const PhysicalPageRef reference = references.front();
 			if (!reference.isValid()) {
-				return std::nullopt;
+				return absent();
 			}
 			if (node->level == 0U) {
-				const auto leaf = pages_.readLocationLeafView(reference);
-				if (leaf->directory_type != directoryType) {
-					throwLocationDirectoryError(FormatError::FERR_INVALID_HEADER,
-												"relocatable location leaf has an unexpected directory type");
-				}
-				validateDecodedRoute(leaf, ordinal, superblock);
-				const auto position = std::lower_bound(
-						leaf->entries.begin(), leaf->entries.end(), logicalId,
-						[](const LocationLeafEntry &entry, uint64_t id) { return entry.logical_id < id; });
-				if (position == leaf->entries.end() || position->logical_id != logicalId) {
-					return std::nullopt;
-				}
-				return *position;
+				return checked(reference);
 			}
 			auto child = pages_.readMetadataRadixUnresolvedView(reference);
 			if (child->kind != CatalogRadixPageKind::CRPK_INTERNAL || child->directory_type != directoryType ||
@@ -2370,6 +2391,18 @@ namespace graph::storage {
 							"relocatable location internal page is newer than its Superblock");
 			node = std::move(child);
 		}
+	}
+
+	std::optional<LocationLeafEntry> LocationDirectory::findOptional(const Superblock &superblock,
+																	 MetadataDirectoryType directoryType,
+																	 uint64_t logicalId) const {
+		return lookupLocation(pages_, superblock, directoryType, logicalId, nullptr);
+	}
+
+	std::optional<PageLocation> detail::RecoveryPageLookup::find(PageId id) {
+		const auto entry = lookupLocation(file, root, MetadataDirectoryType::MDT_PAGE, id.value(), this);
+		if (!entry) return std::nullopt;
+		return PageLocation{id, entry->segment_id, entry->first_page, entry->generation, entry->free_bytes};
 	}
 
 	void LocationDirectory::requireRangeAbsent(const Superblock &superblock, MetadataDirectoryType directoryType,
