@@ -215,7 +215,7 @@ namespace graph::query::execution {
                 queryAllocation.emplace(std::make_shared<MaterializedByteBudget>(
                     bounds.maximum_materialized_bytes, context->resource_account, std::pmr::new_delete_resource()));
 			ExecutionSharedState shared{snapshot, bounds, context, allowDeferredEntityRefs,
-				allowCrossRowEntityBatches, residentOutputBatchBytes, mutationSelection ? &root : nullptr};
+				allowCrossRowEntityBatches, residentOutputBatchBytes, mutationSelection ? &root : nullptr, allowCrossRowEntityBatches && !mutationSelection ? &root : nullptr};
 			ExecutionState state{shared, {}};
 			// A top-level property projection consumes at most one row per
 			// traversal edge. Only that shape can budget target lookahead

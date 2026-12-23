@@ -18,6 +18,8 @@
  * limitations under the License.
  **/
 
+#include <cstdint>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -326,4 +328,32 @@ TEST_F(CppApiTest, RejectsPreparedMutationsInReadOnlyAndFinalizedTransactionsWit
 			db->query().match("node", "PreparedTransactionMustNotPublish").returning({"node"}).build());
 	ASSERT_TRUE(absent.isSuccess()) << absent.getError();
 	EXPECT_FALSE(absent.hasNext());
+}
+
+TEST_F(CppApiTest, RangeAggregateOwnsLongRelationshipMaximumAfterReopen) {
+	using Properties = std::unordered_map<std::string, zyx::Value>;
+	constexpr std::size_t length = 8192;
+	{
+		auto writer = db->beginTransaction();
+		const auto source = writer.createNode("N", Properties{});
+		const auto target = writer.createNode("N", Properties{});
+		std::vector<std::tuple<std::int64_t, std::int64_t, Properties>> edges;
+		for (char letter : std::string("abcdefghijkl")) {
+			edges.emplace_back(source, target, Properties{{"payload", std::string(length, letter)}});
+		}
+		ASSERT_EQ(writer.createEdges("E", edges).size(), edges.size());
+		writer.commit();
+	}
+	db->close();
+	ASSERT_TRUE(db->openIfExists());
+	auto reader = db->beginReadOnlyTransaction();
+	// The existing PropertyValue ordering puts text after integers.
+	auto result = reader.execute("MATCH ()-[e:E]->() WHERE e.payload >= 0 RETURN count(*), max(e.payload)");
+	ASSERT_TRUE(result.isSuccess()) << result.getError();
+	ASSERT_TRUE(result.hasNext());
+	result.next();
+	EXPECT_EQ(std::get<std::int64_t>(result.get(0)), 12);
+	EXPECT_EQ(std::get<std::string>(result.get(1)), std::string(length, 'l'));
+	EXPECT_FALSE(result.hasNext());
+	reader.rollback();
 }
