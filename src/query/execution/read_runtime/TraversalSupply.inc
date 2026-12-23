@@ -2098,7 +2098,9 @@
 
 		[[nodiscard]] std::optional<bool> tryVisitDirectTraversal(
 				const logical::LogicalTraversal &traversal, ExecutionState &state, const InternalVisitor &visitor,
-				const std::vector<std::pair<std::string, PropertyValue>> *additionalEdgeProperties = nullptr) {
+				const std::vector<std::pair<std::string, PropertyValue>> *additionalEdgeProperties = nullptr,
+                const std::function<void(uint64_t,const PropertyValue&)> *rangeSink = nullptr,
+                std::string_view rangeKey = {}, size_t rangeCapacity = 0) {
 			if (!state.shared.allow_deferred_entity_refs || !state.shared.snapshot.supportsNativeNodeRefScans() ||
 				!state.shared.snapshot.supportsNativeEdgeRefScans() ||
 				(traversal.getDirection() != "out" && traversal.getDirection() != "in")) {
@@ -2118,7 +2120,8 @@
 					!sourceScan.getLabels().empty() || !sourceScan.getPropertyPredicates().empty() ||
 					!sourceScan.getRangePredicates().empty() || sourceScan.getCompositeEquality().has_value() ||
 					!sourceScan.getParameterPropertyPredicates().empty();
-			if (sourceConstrained && state.shared.snapshot.supportsNativeAdjacentEdgeRefScans()) {
+			if (rangeSink && sourceConstrained) return std::nullopt;
+            if (sourceConstrained && state.shared.snapshot.supportsNativeAdjacentEdgeRefScans()) {
 				return std::nullopt;
 			}
 			if (sourceScan.getVariable() != traversal.getSourceVar() ||
@@ -2402,7 +2405,7 @@
 			// Property-bearing traversals use bounded batches; topology-only rows
 			// remain one-at-a-time so a visitor can stop before the next physical
 			// Edge is fetched (an observable early-termination contract).
-			const size_t desiredEdgeBatchCapacity =
+			const size_t desiredEdgeBatchCapacity = rangeSink ? rangeCapacity :
 					edgePredicates.empty() && targetPredicates.empty()
 							? size_t{1U}
 							: std::min({DEFAULT_PROPERTY_BATCH_ROWS, state.shared.bounds.maximum_edge_records,
@@ -2411,8 +2414,8 @@
 					std::max<size_t>(1U, state.shared.materialized_budget.available() / (8U * sizeof(PendingEdge))));
 			detail::BudgetMemoryResource pendingMemory(state.shared.materialized_budget);
 			utils::AdmissionPmrVector<PendingEdge> pending{&pendingMemory};
-			pending.reserve(edgeBatchCapacity);
-			const auto flushPending = [&]() {
+			pending.reserve(edgeBatchCapacity);const auto rangeFence = rangeSink ? state.shared.snapshot.mutationFence() : std::nullopt;
+            const auto flushPending = [&]() {
 				if (pending.empty()) {
 					return continueVisitor;
 				}
@@ -2422,7 +2425,9 @@
 				// traversal keeps edgeBatchCapacity == 1 and therefore retains its
 				// strict visitor early-termination contract.
 				if (globalEdgePath && state.shared.snapshot.supportsNodeExistenceProbes()) {
-					std::vector<uint64_t> sourceIds;
+					MaterializedByteReservation sourceLease(&state.shared.materialized_budget);
+                    if (rangeSink) sourceLease.set(pending.size()*sizeof(uint64_t)+((pending.size()+63)/64)*8);
+                    std::vector<uint64_t> sourceIds;
 					sourceIds.reserve(pending.size());
 					for (const PendingEdge &candidate: pending) {
 						if (candidate.source_ordinal >= sources.size()) {
@@ -2444,7 +2449,79 @@
 								"logical graph backend returned an Edge topology with a missing source Node");
 					}
 				}
-				detail::BudgetMemoryResource selectionMemory(state.shared.materialized_budget);
+				if (rangeSink) {
+    auto verify = [&] {
+        if (rangeFence && state.shared.snapshot.mutationFence()!=rangeFence)
+            throw std::runtime_error("transaction changed during resumable Property prefetch");
+    };
+    verify();
+    const auto n=pending.size();
+    detail::BudgetMemoryResource mem(state.shared.materialized_budget);
+    utils::AdmissionPmrVector<size_t> order(&mem);
+    utils::AdmissionPmrVector<uint64_t> ids(&mem);
+    // Keep retained bytes charged until all cells have been destroyed, including on unwind.
+    MaterializedByteReservation payload(&state.shared.materialized_budget);
+    utils::AdmissionPmrVector<std::optional<PropertyValue>> cells(&mem);
+    order.reserve(n); ids.reserve(n); cells.resize(n);
+    for(size_t j=0;j<n;++j){checkGuard(state);order.push_back(j);}
+    auto id=[&](size_t j){return pending[j].topology.edge_id;};
+    auto less=[&](size_t a,size_t b){return id(a)<id(b);};
+    if(!std::ranges::is_sorted(order,less))std::ranges::sort(order,less);
+    for(auto j:order)ids.push_back(id(j));
+    const std::array<std::string_view,1> keys{rangeKey};
+    const auto read=[&](const auto& self,size_t first,size_t end)->void{
+        verify();checkGuard(state);
+        size_t i=first;
+        while(i<end){
+            if(cells[order[i]]){++i;continue;}
+            size_t stop=i+1;
+            while(stop<end&&!cells[order[stop]])++stop;
+            MaterializedByteReservation producer(&state.shared.materialized_budget);
+            struct Split{};
+            const auto admit=[&](size_t bytes){
+                auto next=checkedSizeAdd(producer.bytes(),bytes,"logical-plan Property source size overflowed");
+                if(producer.wouldExceed(next))throw Split{};
+                producer.set(next);
+            };
+            const auto receive=[&](size_t relative,size_t column,std::optional<PropertyValue> v){
+                verify();
+                if(relative>=stop-i||column)throw std::runtime_error("logical graph backend changed Property cell cardinality");
+                auto& dest=cells[order[i+relative]];
+                if(dest)throw std::runtime_error("logical graph backend repeated a Property cell");
+                if(v){
+                    auto bytes=retainedExpressionValueBytes(*v,state);
+                    auto transfer=std::min(bytes,producer.bytes());
+                    payload.absorb(producer.splitOff(transfer));
+                    if(transfer<bytes)payload.set(checkedSizeAdd(payload.bytes(),bytes-transfer,"payload overflow"));
+                    dest.emplace(std::move(*v));
+                }else dest.emplace();
+            };
+            try{
+                state.shared.snapshot.readEdgePropertyCellsSortedWithAdmission(
+                    std::span<const uint64_t>(ids).subspan(i,stop-i),keys,std::cref(receive),std::cref(admit));
+            }catch(const Split&){
+                producer.reset();
+                if(stop-i==1)throw std::runtime_error("logical-plan Property batch exceeded its byte bound");
+                size_t mid=i+(stop-i)/2;
+                self(self,i,mid);self(self,mid,stop);
+            }
+            verify();
+            for(;i<stop;++i)if(!cells[order[i]])cells[order[i]].emplace();
+        }
+    };
+    read(read,0,n);
+    debug::PerfTrace::addValue("a277.range.rows",static_cast<int64_t>(n));
+#ifdef A277_TRACE
+    std::fprintf(stderr,"B %zu\n",n);
+#endif
+    for(size_t j=0;j<n;++j){
+        checkGuard(state);checkGuard(state);
+        (*rangeSink)(id(j),*cells[j]);
+    }
+    cells.clear();pending.clear();
+    return true;
+}
+detail::BudgetMemoryResource selectionMemory(state.shared.materialized_budget);
 				SelectionVector selection(pending.size(), &selectionMemory);
 				MaterializedByteReservation selectedPropertyBytes(&state.shared.materialized_budget);
 				MaterializedByteReservation reorderedPropertyBytes(&state.shared.materialized_budget);
@@ -2788,7 +2865,7 @@
 						// Property-bearing batches validate source liveness in flushPending().
 						// Keep the scalar check only for topology-only batches, whose capacity is
 						// intentionally one to preserve strict early termination.
-						if (state.shared.snapshot.supportsNodeExistenceProbes() && edgeBatchCapacity == 1U &&
+						if (state.shared.snapshot.supportsNodeExistenceProbes() && (rangeSink || edgeBatchCapacity == 1U) &&
 							!state.shared.snapshot.containsNode(sourceId)) {
 							return true;
 						}

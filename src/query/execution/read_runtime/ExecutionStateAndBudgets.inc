@@ -88,6 +88,7 @@
 			bool allow_cross_row_entity_batches = false;
 			size_t resident_output_batch_bytes = 0U;
             const logical::LogicalOperator *mutation_selection = nullptr;
+            const logical::LogicalOperator *terminal_range_root = nullptr;
 			MaterializedByteBudget materialized_budget{bounds.maximum_materialized_bytes - resident_output_batch_bytes,
 				context ? context->resource_account : nullptr, MaterializedByteBudget::OptionalAccountTag{}};
 			detail::ProcedureBudgetHandoff procedure_handoff{materialized_budget};
