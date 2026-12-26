@@ -1,0 +1,163 @@
+--- a/src/query/execution/LogicalPlanReadRuntime.cpp
++++ b/src/query/execution/LogicalPlanReadRuntime.cpp
+@@ -1,3 +1,4 @@
++thread_local bool a638_allow=false;
+ #include "graph/storage/LogicalGraphNodeScan.hpp"
+ #include <exception>
+ #include "graph/utils/AdmissionPmrContainers.hpp"
+@@ -217,6 +218,9 @@
+ 			ExecutionSharedState shared{snapshot, bounds, context, allowDeferredEntityRefs,
+ 				allowCrossRowEntityBatches, residentOutputBatchBytes, mutationSelection ? &root : nullptr};
+ 			ExecutionState state{shared, {}};
++            if(context && context->execMode==ExecMode::EM_READ_ONLY && !mutationSelection &&
++                root.getType()==logical::LogicalOpType::LOP_AGGREGATE)
++                state.task.typed_second=&root;
+ 			// A top-level property projection consumes at most one row per
+ 			// traversal edge. Only that shape can budget target lookahead
+ 			// from the number of edges already examined.
+--- a/src/query/execution/read_runtime/TraversalOperator.inc
++++ b/src/query/execution/read_runtime/TraversalOperator.inc
+@@ -1,4 +1,10 @@
+ 				case logical::LogicalOpType::LOP_TRAVERSAL: {
++                    // Ephemeral, local to this one traversal on the pinned read view.
++                    using Route=storage::EntityRef;
++                    detail::BudgetMemoryResource routeBudget(state.shared.materialized_budget);
++                    utils::AdmissionPmrVector<Route> routes(&routeBudget);
++                    bool complete=false;
++
+                     debug::PerfTrace::addValue("logical_plan.consumer_adapter.expand.calls", 1);
+ 					const auto &traversal = dynamic_cast<const logical::LogicalTraversal &>(op);
+ 					const std::string &direction = traversal.getDirection();
+@@ -49,6 +55,20 @@
+ 							std::optional<storage::LogicalGraphAdjacencyContinuation> continuation;
+ 							uint64_t previousEdgeId = 0U;
+ 							if (useReferencePages) {
++                                bool buildRoute=adjacencyDirection==storage::LogicalGraphReadDirection::LGRD_OUTGOING && state.task.typed_second==&op && relationshipTypeToken.has_value();
++                                debug::PerfTrace::addValue("experimental.selected",buildRoute);
++                                const bool reuse=buildRoute && complete && !routes.empty() &&
++                                    routes.front().source_node_id==sourceNodeId && routes.front().type_token==*relationshipTypeToken;
++                                
++                                if (reuse) {
++                                    checkGuardNow(state);
++                                    buildRoute=false;
++                                    debug::PerfTrace::addValue("experimental.route_replay",1);
++                                } else if(buildRoute) {
++                                    complete=false; routes.clear();
++                                    if (state.shared.materialized_budget.availableWithParent()<sizeof(Route)*4) buildRoute=false;
++                                }
++
+ 								struct TargetCandidate {
+ 										size_t reference_index = 0U;
+ 										uint64_t target_id = 0U;
+@@ -502,8 +522,10 @@
+ 									const size_t pageRecords =
+ 											std::min(remaining, state.shared.bounds.maximum_adjacency_page_records);
+ 									MaterializedByteReservation referenceBytes(&state.shared.materialized_budget);
+-									const auto page = readReferencePageBudgeted(state, sourceNodeId, adjacencyDirection, continuation, pageRecords, referenceBytes);
+-									if (page.edges.size() > pageRecords ||
++									
++                                    using Page = decltype(readReferencePageBudgeted(state, sourceNodeId, adjacencyDirection, continuation, pageRecords, referenceBytes));
++                                    const auto page = reuse ? Page{} : readReferencePageBudgeted(state, sourceNodeId, adjacencyDirection, continuation, pageRecords, referenceBytes);
++                                    if ((!reuse && page.edges.size() > pageRecords) ||
+ 										(page.edges.empty() && page.continuation.has_value()) ||
+ 										(continuation.has_value() &&
+ 										 (page.edges.empty() ||
+@@ -511,7 +533,7 @@
+ 										throw std::runtime_error(
+ 												"logical graph backend returned an invalid adjacency reference page");
+ 									}
+-									for (const storage::EntityRef &reference: page.edges) {
++									for (const storage::EntityRef &reference: (reuse ? std::span<const Route>(routes) : std::span<const Route>(page.edges))) {
+ 										checkGuard(state);
+ 										validateEdgeRef(
+ 												reference,
+@@ -542,7 +564,21 @@
+ 											reference.type_token != *relationshipTypeToken) {
+ 											continue;
+ 										}
+-										pendingReferences.push_back(reference);
++										
++                                        if(buildRoute){
++                                            if(routes.size()==4){buildRoute=false;routes.clear();}
++                                            else {
++                                                if(!routes.capacity()) {
++                                                    try{routes.reserve(4);}
++                                                    catch(const MaterializedByteLimitExceeded&){buildRoute=false;}
++                                                    catch(const detail::ResourceAdmissionDenied&){buildRoute=false;}
++                                                }
++                                                if(buildRoute)
++                                                routes.push_back(reference);
++                                            }
++                                        }
++                                        debug::PerfTrace::addValue(reuse?"experimental.reused":"experimental.actual",1);
++                                        pendingReferences.push_back(reference);
+ 										// Rejected edges still count against this conservative
+ 										// lookahead bound. After reaching it, use scalar delivery.
+ 										const bool reachedLookaheadEnd = labelReader &&
+@@ -555,7 +591,15 @@
+ 									if (!flushReferences()) {
+ 										return false;
+ 									}
+-									if (!page.continuation.has_value()) {
++									
++                                    if(reuse){
++                                        return true;
++                                    }
++                                    if (!page.continuation.has_value()) {
++                                        if(buildRoute&&!routes.empty()){
++                                            complete=true;debug::PerfTrace::addValue("experimental.route_build",1);
++                                        }
++
+ 										return true;
+ 									}
+ 									if (page.edges.empty() ||
+--- a/src/query/execution/read_runtime/AggregateOperator.inc
++++ b/src/query/execution/read_runtime/AggregateOperator.inc
+@@ -227,6 +227,37 @@
+ 
+ 					size_t inputRows = 0U;
+ 					const logical::LogicalOperator &aggregateChild = requireOnlyChild(aggregate);
++                    struct ResetTyped { ExecutionTaskState& task; const logical::LogicalOperator *saved;
++                        ~ResetTyped(){task.typed_second=saved;} } resetTyped{state.task,state.task.typed_second};
++                    state.task.typed_second=nullptr;
++                    debug::PerfTrace::addValue("experimental.immutable",state.shared.snapshot.hasImmutableReadIdentity());
++                    if (::a638_allow && resetTyped.saved==&op && groupExpressions.empty() &&
++                        !state.task.injected_row && !state.task.topk_sort &&
++                        aggregateChild.getType()==logical::LogicalOpType::LOP_TRAVERSAL) {
++                        const auto& outer=static_cast<const logical::LogicalTraversal&>(aggregateChild);
++                        const auto& first=requireOnlyChild(outer);
++                        bool simple=!outer.getEdgeType().empty() && outer.getDirection()!="both" &&
++                            outer.getEdgeProperties().empty() && outer.getTargetProperties().empty() &&
++                            first.getType()==logical::LogicalOpType::LOP_TRAVERSAL;
++                        if(simple){
++                            const auto& inner=static_cast<const logical::LogicalTraversal&>(first);
++                            simple=!inner.getEdgeType().empty() && inner.getTargetVar()==outer.getSourceVar() &&
++                              inner.getEdgeProperties().empty() && inner.getTargetProperties().empty() &&
++                              requireOnlyChild(inner).getType()==logical::LogicalOpType::LOP_NODE_SCAN;
++                        }
++                        for(const auto &item:aggregations){
++                            auto *ref=dynamic_cast<const expressions::VariableReferenceExpression*>(item.argument.get());
++                            if(item.distinct||item.extraArg||!((aggregateFunctionType(item.functionName)==AggregateFunctionType::AGG_COUNT&&!item.argument)||
++                              (aggregateFunctionType(item.functionName)==AggregateFunctionType::AGG_MAX&&ref&&ref->hasProperty()&&ref->getVariableName()==outer.getEdgeVar()))) simple=false;
++                        }
++                        debug::PerfTrace::addValue("experimental.eligible",simple);
++                        if(simple){
++                            const auto fence=state.shared.snapshot.mutationFence();
++                            if(fence && fence->isValid() && !fence->logical_revision &&
++                                state.shared.snapshot.supportsAdjacencyReferenceBufferAdmission())
++                                state.task.typed_second=&aggregateChild;
++                        }
++                    }
+ 					utils::AdmissionPmrVector<std::string_view> aggregateColumnKeys(&aggregateIndexMemory);
+ 					utils::AdmissionPmrVector<size_t> aggregateColumnBindings(&aggregateIndexMemory);
+ 					std::optional<NodeColumnReceiver> aggregateColumnReceiver;
+--- a/src/query/execution/read_runtime/ExecutionStateAndBudgets.inc
++++ b/src/query/execution/read_runtime/ExecutionStateAndBudgets.inc
+@@ -121,6 +121,7 @@
+ 		};
+ 
+ 		struct ExecutionTaskState {
++            const logical::LogicalOperator *typed_second = nullptr;
+             const BorrowedPatternNode *borrowed_pattern_node = nullptr;
+ 			const CertifiedFilterDemand *certified_filter_demand = nullptr;
+ 			const logical::LogicalOperator *one_hop_projection_input = nullptr;

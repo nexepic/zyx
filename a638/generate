@@ -1,0 +1,15 @@
+from pathlib import Path
+p=Path('read_runtime/TraversalOperator.inc')
+s=(Path('../a578/release')/p).read_text()
+s=s.replace('struct Route { uint64_t source, token, predecessor, rid, target; };','using Route=storage::EntityRef;').replace('routes.front().source==','routes.front().source_node_id==').replace('routes.front().token==','routes.front().type_token==').replace('size_t routed=0;','').replace('bool buildRoute=state.task','bool buildRoute=adjacencyDirection==storage::LogicalGraphReadDirection::LGRD_OUTGOING && state.task')
+i=s.index('if(reuse){');j=s.index('if (page.edges.size()',i)
+s=s[:i]+'''using Page = decltype(readReferencePageBudgeted(state, sourceNodeId, adjacencyDirection, continuation, pageRecords, referenceBytes));
+                                    const auto page = reuse ? Page{} : readReferencePageBudgeted(state, sourceNodeId, adjacencyDirection, continuation, pageRecords, referenceBytes);
+                                    '''+s[j:]
+s=s.replace('if (page.edges.size() > pageRecords','if ((!reuse && page.edges.size() > pageRecords)',1)
+s=s.replace('for (const storage::EntityRef &reference: page.edges) {','for (const storage::EntityRef &reference: (reuse ? std::span<const Route>(routes) : std::span<const Route>(page.edges))) {',1)
+s=s.replace('const auto predecessor=previousEdgeId; ','')
+i=s.index('routes.push_back(Route');j=s.index('});',i)
+s=s[:i]+'routes.push_back(reference);'+s[j+3:]
+s=s.replace('if(++routed==routes.size())return true;\n                                        continue;', 'return true;').replace('sizeof(Route)*8','sizeof(Route)*4').replace('routes.size()==8','routes.size()==4').replace('routes.reserve(8)','routes.reserve(4)').replace('if(reuse)debug::PerfTrace::addValue("experimental.route_verified",1);','debug::PerfTrace::addValue(reuse?"experimental.reused":"experimental.actual",1);')
+p.write_text(s)

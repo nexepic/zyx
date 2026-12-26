@@ -1,0 +1,22 @@
+a559/inter16384u0.rows.gz 66349af810a0216d43d935b547430588e029d02c78686c175a65d3aaeaed6cc2
+first7 [(1, 1, '4:E'), (2, 2, '4:E'), (3, 3, '4:E'), (4, 4, '4:T'), (9, 5, '4:E'), (10, 6, '4:T'), (11, 7, '4:E')]
+inter [63, 1] 64 262144 393216
+last RID suffix 128 2 62
+last RID suffix 512 2 61
+last RID suffix 2048 2 55
+spread updates old keys 1 1 63
+spread updates old keys 128 33 63
+spread updates old keys 512 33 63
+a559/sorted16384u0.rows.gz e953322e117c66c4269e51e33f91b5ac9b26ef2afffd3af1e5785f7166dfd0da
+first7 [(1, 1, '4:E'), (2, 2, '4:E'), (3, 3, '4:E'), (4, 4, '4:T'), (9, 5, '4:E'), (10, 6, '4:T'), (11, 7, '4:E')]
+sorted [63, 1] 64 262144 393216
+last RID suffix 128 1 62
+last RID suffix 512 1 61
+last RID suffix 2048 1 55
+spread updates old keys 1 1 63
+spread updates old keys 128 62 63
+spread updates old keys 512 62 63
+/tmp/a280/hot/input/E.csv 23467ba0da9e95ad16873d0a5171138e86b5d1efca822e2cfe05fb4b01c6279a
+/tmp/a280/spread/input/E.csv 7f9e84b18ff5495feb31e8e7e255bbbc3e9ddd9c4001465b4895979f1a36b750
+1M ordinal [4045, 25, 1] 4071 16674816 17301504
+1M wide RID [4831, 30, 1] 4862 19914752 20578304

@@ -1,0 +1,14 @@
+In file included from lookup.cpp:3:
+/path/to/research/zyx-source139/config145/input/src/storage/relocatable/metadata/MetadataStoreOperationsInternal.hpp:47:14: warning: unused function 'isLargeValueMaintenancePool' [-Wunused-function]
+   47 |         bool isLargeValueMaintenancePool(const CatalogEntry &pool) {
+      |              ^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/path/to/research/zyx-source139/config145/input/src/storage/relocatable/metadata/MetadataStoreOperationsInternal.hpp:63:39: warning: unused function 'prepareLogicalIdCapabilities' [-Wunused-function]
+   63 |         PreparedLogicalIdCapabilities prepareLogicalIdCapabilities(
+      |                                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/path/to/research/zyx-source139/config145/input/src/storage/relocatable/metadata/MetadataStoreOperationsInternal.hpp:95:22: warning: unused function 'matchesPageDirectoryOnlyPoolOwnerKind' [-Wunused-function]
+   95 |                 [[nodiscard]] bool matchesPageDirectoryOnlyPoolOwnerKind(SegmentKind poolKind, PageOwnerKind ownerKind) {
+      |                                    ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/path/to/research/zyx-source139/config145/input/src/storage/relocatable/metadata/MetadataStoreOperationsInternal.hpp:110:35: warning: unused function 'openMetadataPoolWithControlScratch' [-Wunused-function]
+  110 |         MetadataPagePoolAllocator openMetadataPoolWithControlScratch(
+      |                                   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+4 warnings generated.

@@ -1,0 +1,66 @@
+--- a/src/query/execution/read_runtime/TraversalSupply.inc
++++ b/src/query/execution/read_runtime/TraversalSupply.inc
+@@ -2132,25 +2132,30 @@
+ 			if (!parameterPredicates.has_value()) {
+ 				return true;
+ 			}
+-			struct SourceRow {
++			struct EmptyCache { bool has_value()const{return false;} LogicalPlanReadRow& operator*(){throw std::logic_error("compact source cache accessed");} void emplace(LogicalPlanReadRow&&){throw std::logic_error("compact source cache populated");} EmptyCache()=default; EmptyCache(std::nullopt_t){} };
++            auto executeSource = [&]<bool Compact>() -> std::optional<bool> {
++            struct SourceRow {
+ 				uint64_t node_id = 0U;
+ 				// A source Property predicate may already have selected fields in its
+ 				// row cache. Retain only that useful state; label-only and unfiltered
+ 				// sources need just their stable EntityId until an Edge survives.
+-				std::optional<LogicalPlanReadRow> cached_row;
++				[[no_unique_address]] std::conditional_t<Compact,EmptyCache,std::optional<LogicalPlanReadRow>> cached_row;
+ 				size_t edges_seen = 0U;
+ 			};
+-			std::vector<SourceRow> sources;
+-			sources.reserve(std::min(state.shared.bounds.maximum_node_records, size_t{4'096U}));
++			detail::BudgetMemoryResource sourceMemory(state.shared.materialized_budget);
++            using Rows=std::conditional_t<Compact,std::pmr::vector<SourceRow>,std::vector<SourceRow>>;
++            Rows sources = [&] { if constexpr(Compact) return Rows(&sourceMemory); else return Rows(); }();
++			sources.reserve(std::min(state.shared.bounds.maximum_node_records, size_t{Compact?16U:4'096U}));
+ 			// An unconstrained source has no predicate that can reduce the Edge
+ 			// stream.  Keep source bindings lazy and let the global Edge cursor drive
+ 			// the pipeline; scanning every Node first would add an unrelated O(|V|)
+ 			// pass to an O(|E|) operation.  The map is query-local and bounded by the
+ 			// same source-record guard used by the old scan path.
+ 			const bool globalEdgePath = !sourceConstrained;
+-			std::unordered_map<uint64_t, size_t> sourceOrdinals;
++			using Ordinals=std::conditional_t<Compact,std::pmr::unordered_map<uint64_t,size_t>,std::unordered_map<uint64_t,size_t>>;
++            Ordinals sourceOrdinals = [&] { if constexpr(Compact) return Ordinals(&sourceMemory); else return Ordinals(); }();
+ 			if (globalEdgePath) {
+-				sourceOrdinals.reserve(std::min(state.shared.bounds.maximum_node_records, size_t{4'096U}));
++				sourceOrdinals.reserve(std::min(state.shared.bounds.maximum_node_records, size_t{Compact?16U:4'096U}));
+ 			} else {
+ 				state.shared.snapshot.visitNodeRefsForLabelPredicate(
+ 						state.shared.bounds.maximum_node_records, sourceScan.getLabels(),
+@@ -2278,7 +2283,7 @@
+ 					}
+ 					return found->values[sourceIndex];
+ 				};
+-				std::vector<SourceRow> selectedSources;
++				Rows selectedSources = [&] { if constexpr(Compact) return Rows(&sourceMemory); else return Rows(); }();
+ 				selectedSources.reserve(sources.size());
+ 				for (size_t sourceIndex = 0U; sourceIndex < sources.size(); ++sourceIndex) {
+ 					checkGuard(state);
+@@ -2794,7 +2799,7 @@
+ 						}
+ 						sourceOrdinal = sources.size();
+ 						sourceOrdinals.emplace(sourceId, sourceOrdinal);
+-						sources.push_back({sourceId, std::nullopt, 0U});
++						try { sources.push_back({sourceId, std::nullopt, 0U}); } catch (...) { sourceOrdinals.erase(sourceId); throw; }
+ 					} else {
+ 						sourceOrdinal = existing->second;
+ 					}
+@@ -2847,5 +2852,8 @@
+ 													  : static_cast<int64_t>(edgeRecords);
+ 			debug::PerfTrace::addValue("logical_plan.direct_edge_records", tracedEdgeRecords);
+ 			return continueVisitor;
++            };
++            if(!sourceConstrained && state.shared.context && state.shared.context->execMode==ExecMode::EM_READ_ONLY) return executeSource.template operator()<true>();
++            return executeSource.template operator()<false>();
+ 		}
+ 

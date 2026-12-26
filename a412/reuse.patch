@@ -1,0 +1,30 @@
+--- ../a402/seek.cpp	2026-12-24 00:39:41.897261473 +0000
++++ seek.cpp	2026-12-24 02:42:03.380652174 +0000
+@@ -1325,6 +1325,7 @@
+  // Reprobe selected pool (including header) before every append.
+  array<pair<size_t,size_t>,2> seek373{{{0,0},{4,0}}};
+  U probes373=0,requests373=0;
++ optional<CatalogEntry> reuse412;bool exhausted412=false;
+  auto leafPool=[&](int role)->CatalogEntry{
+    ++requests373;
+    for(int pass=0;pass<2;++pass){
+@@ -1341,6 +1342,19 @@
+     }
+    }
+    for(auto &x:fresh){auto p=prefixes.at(x.segment_id.value());if((!false||p/64==role)&&p%64<RSS_PAGE_POOL_DATA_FRAME_COUNT)return x;}
++    // The current tree cannot enumerate sealed pools with no current refs.
++    // Keep just one pool cursor. Under the writer, existing masks only grow.
++    if(reuse412 && SharedPagePoolAllocatorTestAccess::available(*m.io_,cur.data_region_offset,*reuse412))return *reuse412;
++    reuse412.reset();
++    if(!exhausted412){
++      m.catalog_.visit(cur,[&](const CatalogEntry& x){
++        if(reuse412||x.kind!=SegmentKind::SGK_B_POOL||x.owner_id!=pool.owner_id||x.segment_id==pool.segment_id)return;
++        ck(x.state==SegmentState::SGS_SEALED && x.generation<=cur.generation && x.committed_lsn<=cur.checkpoint_lsn && m.allocator_.isAllocated(cur,x.physical_slot));
++        if(SharedPagePoolAllocatorTestAccess::available(*m.io_,cur.data_region_offset,x))reuse412=x;
++      });
++      if(reuse412)return *reuse412;
++      exhausted412=true;
++    }
+     U eof=m.io_->fileSize();auto stride=PhysicalSegmentAllocator::checkedSlotOffset(cur.data_region_offset,PhysicalSlotId(2))-PhysicalSegmentAllocator::checkedSlotOffset(cur.data_region_offset,PhysicalSlotId(1));
+     ck(eof>=cur.data_region_offset&&stride);
+     PhysicalSlotId cursor(1+(eof-cur.data_region_offset+stride-1)/stride);

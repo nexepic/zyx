@@ -1,0 +1,11 @@
+import shlex,statistics,collections
+g=collections.defaultdict(list)
+for line in open('pair.log'):
+ z=shlex.split(line)
+ if len(z)<6:continue
+ k,j,b,t,rc,out=z[:6];assert rc=='0'
+ a,h,end=[l.split() for l in out.split('\\n')[:3]]
+ assert a[3]==h[3] and a[3]==('2110' if '4096' in k else '8254')
+ g[k,b].append(list(map(int,[t,a[7],h[7],h[8],h[6],end[2],end[3]])))
+print('process first hot cpu hotDrain rollback destroyClose ms')
+for key,v in g.items():print(*key,len(v),*[round(statistics.median(x)/1e6,5)for x in zip(*v)])

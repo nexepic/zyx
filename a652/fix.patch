@@ -1,0 +1,52 @@
+--- a/TraversalOperator.inc
++++ b/TraversalOperator.inc
+@@ -4,6 +4,10 @@
+                     detail::BudgetMemoryResource routeBudget(state.shared.materialized_budget);
+                     utils::AdmissionPmrVector<Route> routes(&routeBudget);
+                     bool complete=false;
++                    uint64_t lastSource=0;
++                    uint64_t lastType=0;
++                    bool attempted=false;
++                    size_t lastMatchCount=0;
+ 
+                     debug::PerfTrace::addValue("logical_plan.consumer_adapter.expand.calls", 1);
+ 					const auto &traversal = dynamic_cast<const logical::LogicalTraversal &>(op);
+@@ -65,8 +69,16 @@
+                                     buildRoute=false;
+                                     debug::PerfTrace::addValue("experimental.route_replay",1);
+                                 } else if(buildRoute) {
+-                                    complete=false; routes.clear();
+-                                    if (state.shared.materialized_budget.availableWithParent()<sizeof(Route)*4) buildRoute=false;
++                                    const bool repeated=lastSource==sourceNodeId && lastType==*relationshipTypeToken;
++                                    if (!repeated) attempted=false;
++                                    lastSource=sourceNodeId;
++                                    lastType=*relationshipTypeToken;
++                                    buildRoute=repeated && !attempted && lastMatchCount>0 && lastMatchCount<=4;
++                                    lastMatchCount=0;
++                                    if (buildRoute) attempted=true;
++                                    complete=false;
++                                    decltype(routes) empty(&routeBudget);
++                                    routes.swap(empty);
+                                 }
+ 
+ 								struct TargetCandidate {
+@@ -565,6 +577,7 @@
+ 											continue;
+ 										}
+ 										
++                                        if (!reuse && state.task.typed_second==&op && lastMatchCount<5) ++lastMatchCount;
+                                         if(buildRoute){
+                                             if(routes.size()==4){buildRoute=false;routes.clear();}
+                                             else {
+@@ -596,8 +609,9 @@
+                                         return true;
+                                     }
+                                     if (!page.continuation.has_value()) {
+-                                        if(buildRoute&&!routes.empty()){
+-                                            complete=true;debug::PerfTrace::addValue("experimental.route_build",1);
++                                        if(buildRoute && !routes.empty()){
++                                            complete=true;
++                                            debug::PerfTrace::addValue("experimental.route_build",1);
+                                         }
+ 
+ 										return true;

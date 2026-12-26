@@ -1,0 +1,4 @@
+before 22020096 22020096
+before trim writes 0 calls 0 trim writes 0 calls 0 trim syncs 2 reserved 0 us 22395
+status 1 old 22020096 new 21889024 slots 1 cap 22020096
+after 21889024 21889024 decrease 131072 131072

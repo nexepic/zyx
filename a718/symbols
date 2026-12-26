@@ -1,0 +1,6 @@
+0000000000010f10 T graph::storage::RelocatableStorageBackend::commitNativeGraphWriteTransaction(graph::storage::NativeGraphWriteTransaction&)
+0000000000000980 T graph::storage::NativeGraphWritePlanner::beginTransaction()
+000000000000e4d0 T graph::storage::NativeGraphWriteTransaction::stageScalarIndexCreate(graph::storage::BTreePageStore&, graph::storage::BTreeInitialTreeMutationPlan)
+000000000000e000 T graph::storage::NativeGraphWriteTransaction::stageScalarIndexCreate(graph::storage::BTreePageStore&, unsigned long, std::span<graph::storage::BTreePageEntry const, 18446744073709551615ul>)
+0000000000004b80 T graph::storage::BulkBTreeBuilder::planNativeTree(graph::storage::BTreePageStore&, graph::storage::RelocatableMetadataStore&, graph::storage::MetadataSnapshotPin const&, unsigned long, graph::utils::OwnedFunction<graph::utils::OwnedFunction<std::optional<graph::storage::BTreePageEntry> ()> ()> const&, graph::storage::BulkBTreeBuildOptions const&)
+0000000000004f80 T graph::storage::SystemCatalogWriteSession::createIndexDefinition(graph::storage::IndexDefinition)

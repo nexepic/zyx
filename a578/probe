@@ -1,0 +1,29 @@
+from pathlib import Path as P
+import hashlib,subprocess as sp,sys,os,shutil,fcntl
+q='MATCH (a:N {k:0})-[e:E]->(b:N)-[f:T]->(c:N) RETURN COUNT(*),MAX(f.i)'
+D=P('../a559')
+p=P('test.native').absolute()
+def begin(k):
+ rows=[l.split()[:5] for l in open(D/(k+'.in'))]
+ mids=[b for _,a,b,t,i in rows if a=='1' and t=='E']
+ from collections import defaultdict
+ f=defaultdict(list)
+ for _,a,b,t,i in rows:
+  if t=='T':f[a].append(int(i))
+ target=[i for b in mids for i in f[b]]
+ print(k,len(mids),len(target),max(target),flush=True)
+ src=D/(k+'u0.native');b=src.read_bytes()
+ assert hashlib.sha256(b).hexdigest()+'  ./'+src.name in (D/'SHA256').read_text()
+ assert shutil.disk_usage('.').free>len(b)+4000000
+ with p.open('xb') as fd:fd.write(b)
+ return b,str(len(target)),str(max(target))
+def end(b):
+ with p.open('r+b')as fd:
+  fcntl.fcntl(fd,fcntl.F_SETLEASE,fcntl.F_WRLCK)
+  assert fd.read()==b and p.stat().st_nlink==1;p.unlink()
+if __name__=='__main__':
+ for k in sys.argv[1:]:
+  b,n,m=begin(k)
+  r=sp.run(['taskset','-c','2','tmp/fixed',str(p),k,'diag',q,m,n],capture_output=True)
+  P(k+'.diag').write_bytes(r.stderr);P(k+'.plan').write_bytes(r.stdout)
+  end(b);print(r.returncode,r.stderr[-180:]);assert not r.returncode
