@@ -1359,3 +1359,26 @@ TEST(RelocatableBTreePageCodecTest, OpeningPageValidatesWithoutRetainingAllDecod
     }
     EXPECT_EQ(budget->used(), 0U);
 }
+
+TEST(RelocatableBTreePageCodecTest, RefusedFirstKeyBackingReleasesPrefixAndAllowsAnIndependentRetry) {
+    BTreePageEntry input;
+    input.key.resize(2048U, std::byte{'k'});
+    input.value_or_child = 19U;
+    const auto encoded = PackedBTreePageCodec::encode(BTreeNodeKind::BPN_LEAF, std::span(&input, 1U));
+    auto constrained = std::make_shared<graph::query::execution::MaterializedByteBudget>(1024U);
+    {
+        graph::utils::OwnedAllocationScope scope(constrained);
+        EXPECT_THROW(static_cast<void>(PackedBTreePageCodec::decode(BTreeNodeKind::BPN_LEAF, encoded)),
+                     graph::query::execution::MaterializedByteLimitExceeded);
+        EXPECT_EQ(constrained->used(), 0U);
+    }
+    auto roomy = std::make_shared<graph::query::execution::MaterializedByteBudget>(16384U);
+    {
+        graph::utils::OwnedAllocationScope scope(roomy);
+        const auto result = PackedBTreePageCodec::decode(BTreeNodeKind::BPN_LEAF, encoded);
+        ASSERT_EQ(result.size(), 1U);
+        EXPECT_EQ(result.front(), input);
+        EXPECT_GE(roomy->used(), input.key.size());
+    }
+    EXPECT_EQ(roomy->used(), 0U);
+}

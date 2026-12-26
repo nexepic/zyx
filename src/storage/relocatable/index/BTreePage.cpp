@@ -275,7 +275,7 @@ namespace graph::storage {
 			// vector during suffix insertion otherwise retains nearly double capacity.
 			auto &entry = destination();
 			auto &key = entry.key;
-            key.resize(static_cast<size_t>(shared + suffixBytes));
+            key.resizeForFirstFill(static_cast<size_t>(shared + suffixBytes));
             std::copy_n(previous.begin(), static_cast<size_t>(shared), key.begin());
             std::copy_n(stream.begin() + static_cast<std::ptrdiff_t>(offset), static_cast<size_t>(suffixBytes),
                 key.begin() + static_cast<std::ptrdiff_t>(shared));
@@ -580,7 +580,11 @@ namespace graph::storage {
 		const utils::OwnedStdVector<uint32_t> offsets = restartOffsets(bytes, header);
 		utils::OwnedStdVector<BTreePageEntry> entries;
 		entries.reserve(header.entry_count);
-		std::span<const std::byte> previous;
+		// entries.reserve has admitted exactly header.entry_count slots. Keep
+        // their construction in the same active resource throughout this decode.
+        utils::OwnedAllocationScope entryOwner(utils::OwnedAllocationScope::owner());
+        auto &slots = static_cast<std::vector<BTreePageEntry> &>(entries);
+        std::span<const std::byte> previous;
 		const std::span<const std::byte> stream = bytes.subspan(header.stream_offset, header.stream_bytes);
 		size_t offset = 0U;
 		for (uint32_t index = 0U; index < header.entry_count; ++index) {
@@ -593,7 +597,7 @@ namespace graph::storage {
 			// needs a second, genuinely allocated empty-container proxy on MSVC.
 			if (!decodeOneTo(stream, offset, previous, restart, includesValue,
 					[&]() -> BTreePageEntry & {
-						entries.resize(static_cast<size_t>(index) + 1U);
+						slots.emplace_back();
 						return entries.back();
 					})) {
 				throwBTreePageError(FormatError::FERR_BUFFER_TOO_SMALL,

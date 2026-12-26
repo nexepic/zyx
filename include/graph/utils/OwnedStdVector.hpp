@@ -111,6 +111,26 @@ public:
         T candidate(std::forward<Args>(args)...);
         push_back(std::move(candidate)); return Vector::back();
     }
+    // First backing allocation can use this empty vector's existing live
+    // reservation. There is no old backing to keep alongside the new one.
+    void resizeForFirstFill(size_t count) requires std::is_same_v<T, std::byte> {
+        if (detail::standardContainerProxyBytes() != 0U || Vector::capacity() != 0U || !count) {
+            resize(count);
+            return;
+        }
+        const size_t initial = Credit::bytes();
+        Credit::set(detail::addStandardHeapBytes(initial, backingBytes(count)));
+        OwnedAllocationScope scope(Credit::owner());
+        try {
+            Vector::reserve(count);
+        } catch (...) {
+            Credit::set(initial);
+            throw;
+        }
+        if (Vector::capacity() != count)
+            throw std::logic_error("standard vector reserve exceeded its audited capacity");
+        Vector::resize(count);
+    }
     void resize(size_t count) requires std::is_default_constructible_v<T> {
         reserve(count); OwnedAllocationScope scope(Credit::owner()); Vector::resize(count);
     }
