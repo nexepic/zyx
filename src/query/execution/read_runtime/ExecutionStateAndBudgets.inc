@@ -121,6 +121,7 @@
 		};
 
 		struct ExecutionTaskState {
+            const logical::LogicalOperator *a806_filter = nullptr;
             const BorrowedPatternNode *borrowed_pattern_node = nullptr;
 			const CertifiedFilterDemand *certified_filter_demand = nullptr;
 			const logical::LogicalOperator *one_hop_projection_input = nullptr;

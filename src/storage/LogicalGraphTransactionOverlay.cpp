@@ -1,3 +1,8 @@
+#include <utility>
+namespace graph::storage {
+extern thread_local bool a806_unique_only;
+thread_local bool a807_eligibility_probe = false;
+}
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 /**
  * @file LogicalGraphTransactionOverlay.cpp

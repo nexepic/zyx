@@ -316,6 +316,11 @@
 			const std::vector<std::pair<std::string, PropertyValue>> &properties, size_t maximumNodes,
 			size_t maximumPropertyEntries, NativeReadSession *session, IndexCandidateBatchVisitor *visitor,
 			bool *visitorCompleted, size_t maximumCandidateBytes) const {
+        const bool a806 = std::exchange(graph::storage::a806_unique_only, false);
+        const auto *coldRequest = a806 ? a808_cached_unique_request : nullptr;
+        const auto *coldProof = coldRequest && coldRequest->proof ? &*coldRequest->proof : nullptr;
+        if (coldProof && coldRequest->proofSnapshot != &snapshot)
+            throw FormatException(FormatError::FERR_INVALID_STATE, "Cold unique proof snapshot changed");
 		if (visitorCompleted != nullptr) {
 			*visitorCompleted = true;
 		}
@@ -368,6 +373,7 @@
 		}
 		const std::optional<uint64_t> labelToken = resolveLabelToken();
 		if (!labelToken.has_value()) {
+            if (a806) return std::nullopt;
 			IndexCandidateBatch empty;
 			empty.snapshot_generation = snapshot.superblock().generation.value();
 			empty.exact_match_verified = true;
@@ -383,7 +389,7 @@
 		const std::vector<ConstraintDefinition> *cachedConstraints =
 				session == nullptr ? nullptr : session->constraintDefinitions(options_.maximum_constraint_definitions);
 		utils::OwnedStdVector<ConstraintDefinition> loadedConstraints;
-		if (cachedConstraints == nullptr) {
+		if (cachedConstraints == nullptr && coldProof == nullptr) {
 			debug::PerfTrace::addValue("native_graph.read.index_candidate_constraint_definition_read", 1);
 			loadedConstraints = readAllConstraintDefinitions(snapshot, options_.maximum_constraint_definitions);
 			if (session != nullptr) {
@@ -391,14 +397,16 @@
 				cachedConstraints = session->constraintDefinitions(options_.maximum_constraint_definitions);
 			}
 		}
-		const std::vector<ConstraintDefinition> &definitions =
-				cachedConstraints == nullptr ? loadedConstraints : *cachedConstraints;
+        const std::span<const ConstraintDefinition> definitions = coldProof
+                ? std::span<const ConstraintDefinition>(coldProof, 1)
+                : std::span<const ConstraintDefinition>(cachedConstraints == nullptr ? loadedConstraints : *cachedConstraints);
 		for (const ConstraintDefinition &definition: definitions) {
 			const bool supportsExactLookup = definition.entity_kind == ConstraintDefinitionEntityKind::CDEK_NODE &&
 											 (definition.kind == ConstraintDefinitionKind::CDK_UNIQUE ||
 											  definition.kind == ConstraintDefinitionKind::CDK_NODE_KEY) &&
 											 definition.schema_token_id == *labelToken;
-			if (!supportsExactLookup || definition.property_names.size() != predicateValues.size()) {
+			if (!supportsExactLookup || definition.property_names.size() != predicateValues.size() ||
+                (a806 && definition.kind != ConstraintDefinitionKind::CDK_UNIQUE)) {
 				continue;
 			}
 			std::set<std::string> definitionNames(definition.property_names.begin(), definition.property_names.end());
@@ -518,7 +526,8 @@
 			return result;
 		}
 
-		const std::vector<IndexDefinition> *cachedIndexes =
+		if (a806) return std::nullopt;
+        const std::vector<IndexDefinition> *cachedIndexes =
 				session == nullptr ? nullptr : session->indexDefinitions(options_.maximum_index_definitions);
 		utils::OwnedStdVector<IndexDefinition> loadedIndexes;
 		if (cachedIndexes == nullptr) {

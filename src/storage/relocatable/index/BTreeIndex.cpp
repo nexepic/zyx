@@ -7,6 +7,7 @@
  **/
 
 #include "graph/storage/relocatable/index/BTreeIndex.hpp"
+#include "query/execution/MandatoryFilter.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -160,7 +161,11 @@ namespace graph::storage {
 			throwBTreeIndexError(FormatError::FERR_INVALID_HEADER,
 								 "relocatable B+Tree root leaf cannot have sibling links");
 		}
-		return page;
+		if (a822_catalog_checkpoint) {
+            (*a822_catalog_checkpoint)();
+            if (header.level > 8U) throw A822ProbeDepthBound{};
+        }
+        return page;
 	}
 
 	BTreePage BTreeIndex::descendToLeaf(const MetadataSnapshotPin &snapshot, BTreePage page,
@@ -188,7 +193,9 @@ namespace graph::storage {
 		for (;;) {
 			if (cancellation != nullptr) {
 				cancellation->check();
-			}
+			} else if (a822_catalog_checkpoint) {
+                (*a822_catalog_checkpoint)();
+            }
 			validateIndexPage(*page, index_id_);
 			const BTreePageHeader header = page->header();
 			auto entries = decodedEntries.has_value() ? std::move(*decodedEntries) : page->entries();
@@ -261,7 +268,9 @@ namespace graph::storage {
 		for (size_t ancestorOrdinal = traversal.size(); ancestorOrdinal != 0U; --ancestorOrdinal) {
 			if (cancellation != nullptr) {
 				cancellation->check();
-			}
+			} else if (a822_catalog_checkpoint) {
+                (*a822_catalog_checkpoint)();
+            }
 			TraversalStep &ancestor = traversal[ancestorOrdinal - 1U];
 			// `descendToLeaf` validated and captured every route page. Reuse that
 			// decoded view; the snapshot still guards the eventual child read.
@@ -336,8 +345,8 @@ namespace graph::storage {
 		utils::OwnedStdVector<BTreePageEntry> entries;
 		// Reuse the entries authenticated during descent, including separator
 		// bounds and leaf layout, rather than decoding the same leaf again.
-		static_cast<void>(descendToLeaf(snapshot, std::move(*root), key, BufferPoolReadHint::BPRH_NORMAL,
-				nullptr, nullptr, &entries));
+        static_cast<void>(descendToLeaf(snapshot, std::move(*root), key, BufferPoolReadHint::BPRH_NORMAL,
+                nullptr, nullptr, &entries));
 		const auto position = std::lower_bound(entries.begin(), entries.end(), key,
 											   [](const BTreePageEntry &entry, std::span<const std::byte> candidate) {
 												   return lessKey(entry.key, candidate);
@@ -426,7 +435,9 @@ namespace graph::storage {
 		for (;;) {
 			if (cancellation != nullptr) {
 				cancellation->check();
-			}
+			} else if (a822_catalog_checkpoint) {
+                (*a822_catalog_checkpoint)();
+            }
 			const BTreePageHeader header = leaf.header();
 			if (!visited.insert(header.page_id).second) {
 				throwBTreeIndexError(FormatError::FERR_INVALID_HEADER,

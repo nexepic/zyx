@@ -480,6 +480,7 @@ set(ZYX_NATIVE_TEST_SOURCES
     "${PROJECT_SOURCE_DIR}/tests/integration/test_IntegrationCypherNewFeatures.cpp"
     "${PROJECT_SOURCE_DIR}/tests/integration/test_IntegrationCypherPatterns.cpp"
     "${PROJECT_SOURCE_DIR}/tests/integration/test_IntegrationDatabase.cpp"
+    "${PROJECT_SOURCE_DIR}/tests/integration/test_ExperimentalInt64Index.cpp"
     "${PROJECT_SOURCE_DIR}/tests/integration/test_IntegrationConstraints.cpp"
     "${PROJECT_SOURCE_DIR}/tests/integration/test_IntegrationCypherWithPipeline.cpp"
     "${PROJECT_SOURCE_DIR}/tests/integration/test_IntegrationHeterogeneousLists.cpp"
