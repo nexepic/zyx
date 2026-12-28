@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <fstream>
 #include "graph/query/execution/MaterializedByteBudget.hpp"
 #include "graph/storage/relocatable/property/HybridPropertyPageImage.hpp"
 #include "graph/storage/relocatable/property/HybridPropertyFieldView.hpp"
@@ -343,7 +344,12 @@ TEST_F(HybridPropertyPhysicalReaderTest, ValidChecksumsDoNotAuthorizeForeignOwne
         const auto encoded = PageOwnerHeaderCodec::encode(header);
         std::copy(encoded.begin(), encoded.end(), expected.begin());
         std::array<std::byte, RSS_PAGE_SIZE> persisted{};
-        ASSERT_EQ(io_->readAtUncached(offset, persisted.data(), persisted.size()), persisted.size());
+        std::ifstream disk(path_, std::ios::binary);
+        ASSERT_TRUE(disk.is_open());
+        disk.seekg(static_cast<std::streamoff>(offset));
+        ASSERT_TRUE(disk.good());
+        disk.read(reinterpret_cast<char *>(persisted.data()), static_cast<std::streamsize>(persisted.size()));
+        ASSERT_EQ(disk.gcount(), static_cast<std::streamsize>(persisted.size()));
         ASSERT_EQ(persisted, expected);
     };
     for (const bool cached : {false, true}) {
