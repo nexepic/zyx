@@ -14,6 +14,7 @@
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <filesystem>
+#include <array>
 #include <gtest/gtest.h>
 
 #include "graph/core/Database.hpp"
@@ -246,4 +247,133 @@ TEST_F(ReadOnlyTransactionPublicTest, SequentialReadOnlyThenWriteTxn) {
 		count++;
 	}
 	EXPECT_EQ(count, 3);
+}
+
+namespace {
+enum class ReaderFile { Direct, HardLink, IndependentCopy };
+
+void checkRelationshipPageVersions(std::unique_ptr<zyx::Database> &db, const fs::path &testDbPath,
+                                   ReaderFile readerFile) {
+	db->setThreadPoolSize(1);
+	{
+		auto seed = db->beginTransaction();
+		ASSERT_EQ(seed.createNode("N", {}), 3U);
+		ASSERT_EQ(seed.createNode("N", {}), 4U);
+		seed.commit();
+	}
+	for (int i = 0; i < 2; ++i) {
+		auto seed = db->beginTransaction();
+		ASSERT_GT(seed.createEdge(3, 4, "E", {{"i", int64_t{2}}}), 0U);
+		seed.commit();
+	}
+	const auto readRows = [](zyx::Transaction &tx) {
+		auto result = tx.execute("MATCH (a:N)-[e:E]->(b:N) RETURN id(e),id(a),id(b),e.i ORDER BY id(e)");
+		if (!result.isSuccess())
+			throw std::runtime_error(result.getError());
+		std::vector<std::array<int64_t, 4>> rows;
+		while (result.hasNext()) {
+			result.next();
+			rows.push_back({std::get<int64_t>(result.get(0)), std::get<int64_t>(result.get(1)),
+							std::get<int64_t>(result.get(2)), std::get<int64_t>(result.get(3))});
+		}
+		return rows;
+	};
+	const fs::path alternate = testDbPath.string() + ".alternate";
+	struct Cleanup {
+		fs::path path;
+		~Cleanup() { std::error_code error; fs::remove(path, error); }
+	} cleanup{alternate};
+	std::unique_ptr<zyx::Database> other;
+	if (readerFile != ReaderFile::Direct) {
+		std::error_code error;
+		if (readerFile == ReaderFile::HardLink) {
+			fs::create_hard_link(testDbPath, alternate, error);
+			if (error) GTEST_SKIP() << "hard links unavailable: " << error.message();
+			ASSERT_TRUE(fs::equivalent(testDbPath, alternate));
+		} else {
+			db->close();
+			ASSERT_TRUE(fs::copy_file(testDbPath, alternate));
+			ASSERT_FALSE(fs::equivalent(testDbPath, alternate));
+			ASSERT_TRUE(db->openIfExists());
+		}
+		other = std::make_unique<zyx::Database>(alternate.string());
+		other->setThreadPoolSize(1);
+		ASSERT_TRUE(other->openIfExists());
+	}
+	auto &reader = other ? *other : *db;
+	zyx::Database writer(testDbPath.string());
+	writer.setThreadPoolSize(1);
+	ASSERT_TRUE(writer.openIfExists());
+	const auto mutate = [&](const std::string &statement, bool publish = true) {
+		auto tx = writer.beginTransaction();
+		auto result = tx.execute(statement);
+		ASSERT_TRUE(result.isSuccess()) << result.getError();
+		while (result.hasNext()) result.next();
+		if (publish) tx.commit();
+		else tx.rollback();
+	};
+
+	auto before = reader.beginReadOnlyTransaction();
+	const auto first = readRows(before);
+	ASSERT_EQ(first.size(), 2U);
+	mutate("MATCH (a:N) WHERE id(a)=3 REMOVE a:N RETURN id(a)");
+	EXPECT_EQ(readRows(before), first);
+	if (readerFile == ReaderFile::IndependentCopy) {
+		auto freshCopy = reader.beginReadOnlyTransaction();
+		EXPECT_EQ(readRows(freshCopy), first);
+		auto freshOriginal = writer.beginReadOnlyTransaction();
+		EXPECT_TRUE(readRows(freshOriginal).empty());
+		return;
+	}
+	before.rollback();
+	auto removedLabel = reader.beginReadOnlyTransaction();
+	EXPECT_TRUE(readRows(removedLabel).empty());
+	auto create = writer.beginTransaction();
+	for (const char *query : {
+		 "MATCH (a) WHERE id(a)=3 SET a:N RETURN id(a)",
+		 "MATCH (a:N),(b:N) WHERE id(a)=3 AND id(b)=4 CREATE (a)-[e:E {i:2}]->(b) RETURN id(e)",
+		 "MATCH (a:N) WHERE id(a)=3 CREATE (a)-[e:E {i:2}]->(a) RETURN id(e)"}) {
+		auto result = create.execute(query);
+		ASSERT_TRUE(result.isSuccess()) << result.getError();
+		while (result.hasNext()) result.next();
+	}
+	create.commit();
+	EXPECT_TRUE(readRows(removedLabel).empty());
+	removedLabel.rollback();
+
+	auto old = reader.beginReadOnlyTransaction();
+	const auto four = readRows(old);
+	ASSERT_EQ(four.size(), 4U);
+	mutate("MATCH ()-[e:E]->() WHERE id(e)=" + std::to_string(four.front()[0]) + " DELETE e RETURN count(*)");
+	EXPECT_EQ(readRows(old), four);
+	auto fresh = reader.beginReadOnlyTransaction();
+	const auto three = readRows(fresh);
+	ASSERT_EQ(three, (std::vector<std::array<int64_t, 4>>(four.begin() + 1, four.end())));
+	mutate("MATCH ()-[e:E]->() WHERE id(e)=" + std::to_string(three.front()[0]) + " SET e.i=333 RETURN e.i", false);
+	fresh.rollback();
+	auto afterRollback = reader.beginReadOnlyTransaction();
+	EXPECT_EQ(readRows(afterRollback), three);
+	mutate("MATCH ()-[e:E]->() WHERE id(e)=" + std::to_string(three.front()[0]) + " SET e.i=222 RETURN e.i");
+	EXPECT_EQ(readRows(afterRollback), three);
+	auto expected = three;
+	expected.front()[3] = 222;
+	auto afterCommit = reader.beginReadOnlyTransaction();
+	EXPECT_EQ(readRows(afterCommit), expected);
+	zyx::Database reopened(testDbPath.string());
+	ASSERT_TRUE(reopened.openIfExists());
+	auto independent = reopened.beginReadOnlyTransaction();
+	EXPECT_EQ(readRows(independent), expected);
+}
+} // namespace
+
+TEST_F(ReadOnlyTransactionPublicTest, ExistingHandleSeesCommittedRelationshipPageVersion) {
+	checkRelationshipPageVersions(db, testDbPath, ReaderFile::Direct);
+}
+
+TEST_F(ReadOnlyTransactionPublicTest, HardLinkReaderSeesCommittedRelationshipPageVersion) {
+	checkRelationshipPageVersions(db, testDbPath, ReaderFile::HardLink);
+}
+
+TEST_F(ReadOnlyTransactionPublicTest, IndependentCopyDoesNotFollowOriginalPublication) {
+	checkRelationshipPageVersions(db, testDbPath, ReaderFile::IndependentCopy);
 }

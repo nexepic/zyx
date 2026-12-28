@@ -1312,8 +1312,17 @@ namespace graph::storage {
 					"relocatable shared page-pool header disagrees with its Page Directory mapping");
 		}
 		const uint64_t pageOffset = poolOffset + static_cast<uint64_t>(location.page_index) * RSS_PAGE_SIZE;
-		const std::array<std::byte, RSS_PAGE_SIZE> pageBytes = readTypedPage(
-				*io_, pageOffset, location.generation, "relocatable shared page owner header is truncated", hint);
+        std::array<std::byte, RSS_PAGE_SIZE> pageBytes;
+        const BufferPoolPageKey dataKey{pageOffset, location.generation.value()};
+        const auto cache = io_->bufferPool();
+        const auto effectiveHint = StorageIO::SequentialReadScope::activeFor(*io_) ? BufferPoolReadHint::BPRH_SEQUENTIAL : hint;
+        const auto bytesRead = cache
+            ? cache->readSnapshotPage(dataKey, snapshot.superblock().generation.value(), pageBytes, effectiveHint)
+            : io_->readAtSequential(pageOffset, pageBytes.data(), pageBytes.size());
+        if (cache) io_->recordRead(bytesRead);
+        if (bytesRead != pageBytes.size())
+            throwSharedPagePoolAllocatorError(FormatError::FERR_BUFFER_TOO_SMALL,
+                                             "relocatable shared page owner header is truncated");
 		std::array<std::byte, RSS_PAGE_OWNER_HEADER_BYTES> ownerBytes{};
 		std::copy_n(pageBytes.begin(), ownerBytes.size(), ownerBytes.begin());
 		const PageOwnerHeader owner = PageOwnerHeaderCodec::decode(ownerBytes);
@@ -1419,7 +1428,15 @@ namespace graph::storage {
 		const uint64_t pageOffset = poolOffset + static_cast<uint64_t>(location.page_index) * RSS_PAGE_SIZE;
         std::optional<BufferPool::Pin> pagePin;
         try {
-            pagePin = io_->pinTypedPage({pageOffset, location.generation.value()}, hint);
+            const auto cache = io_->bufferPool();
+            if (cache && !StorageIO::SequentialReadScope::activeFor(*io_)) {
+                pagePin = cache->pinSnapshotPage({pageOffset, location.generation.value()},
+                                                 snapshot.superblock().generation.value(), hint);
+                if (pagePin) {
+                    pagePin->pool_owner_ = cache;
+                    io_->recordRead(pagePin->validBytes());
+                }
+            }
         } catch (const query::execution::detail::ResourceAdmissionDenied &) {
             // The validated pool/location can still be read through an owned
             // copy; optional pin admission is not a logical read failure.
@@ -1487,7 +1504,8 @@ namespace graph::storage {
 			keys.push_back({poolOffset + static_cast<uint64_t>(location.page_index) * RSS_PAGE_SIZE,
 							location.generation.value()});
 		}
-		io_->prefetchPages(keys, admissionHint);
+		if (const auto cache = io_->bufferPool())
+            cache->prefetchSnapshotPages(keys, snapshot.superblock().generation.value(), admissionHint);
 	}
 
 	uint8_t SharedPagePoolAllocator::availableFrameCount(const CatalogEntry &pool) const {

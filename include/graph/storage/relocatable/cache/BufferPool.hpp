@@ -50,6 +50,7 @@ namespace graph::storage {
 		private:
 			friend class BufferPool;
 			friend class StorageIO;
+            friend class SharedPagePoolAllocator;
 			Pin(BufferPool *pool, BufferPoolPageKey key, bool writable) : pool_(pool), key_(key), writable_(writable) {}
 			void release() noexcept;
 
@@ -94,6 +95,12 @@ namespace graph::storage {
 		void write(uint64_t offset, std::span<const std::byte> input);
 		// Sequential readahead remains transient after the matching demand read;
 		// ordinary prefetch retains the warmed page in the working set.
+        std::optional<Pin> pinSnapshotPage(BufferPoolPageKey key, uint64_t generation, BufferPoolReadHint hint);
+        size_t readSnapshotPage(BufferPoolPageKey key, uint64_t generation,
+                                std::span<std::byte, RSS_BUFFER_POOL_PAGE_BYTES> output, BufferPoolReadHint hint);
+        void prefetchSnapshotPages(std::span<const BufferPoolPageKey> keys, uint64_t generation,
+                                   BufferPoolReadHint hint);
+
 		void prefetch(std::span<const BufferPoolPageKey> keys,
 					  BufferPoolReadHint admissionHint = BufferPoolReadHint::BPRH_PREFETCH);
 		void flush();
@@ -124,7 +131,8 @@ namespace graph::storage {
 
 		using PageQueue = utils::AdmissionPmrList<BufferPoolPageKey>;
 		struct Entry {
-			BufferPoolPageKey key{};
+			uint64_t writeback_offset = 0;
+			uint64_t snapshot_generation = 0;
 			Entry *dirty_previous = nullptr;
 			Entry *dirty_next = nullptr;
 			PageBytes bytes{};
@@ -141,6 +149,8 @@ namespace graph::storage {
 		[[nodiscard]] static bool isAligned(BufferPoolPageKey key) noexcept;
 		static void requireTypedPageRange(BufferPoolPageKey firstKey, size_t bytes, const char *operation);
 		[[nodiscard]] Entry &loadLocked(BufferPoolPageKey key, BufferPoolReadHint hint);
+        Entry &loadMissLocked(BufferPoolPageKey key, BufferPoolReadHint hint);
+        Entry &recordHitLocked(BufferPoolPageKey key, Entry &entry);
 		std::shared_ptr<Entry> allocateEntryLocked();
 		Entry &storeEntryLocked(BufferPoolPageKey key, std::shared_ptr<Entry> entry);
 		void promoteLocked(BufferPoolPageKey key, Entry &entry);
