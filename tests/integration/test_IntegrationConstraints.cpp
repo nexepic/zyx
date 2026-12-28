@@ -22,6 +22,11 @@
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <filesystem>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include "zyx/zyx.hpp"
+#include "graph/debug/PerfTrace.hpp"
 #include <gtest/gtest.h>
 
 #include "graph/core/Database.hpp"
@@ -362,4 +367,127 @@ TEST_F(IntegrationConstraintTest, ConstraintPersistsAcrossRestart) {
 	// Should still allow valid data
 	auto result = execute("CREATE (n:Person {name: 'Alice'})");
 	EXPECT_EQ(result.rowCount(), 1UL);
+}
+
+TEST_F(IntegrationConstraintTest, FloatingExactIndexesPreserveStoredZeroBits) {
+	const auto path = testDbPath.string() + ".float";
+	struct RemoveFixture {
+		std::string path;
+		~RemoveFixture() {
+			std::error_code error;
+			std::filesystem::remove(path, error);
+		}
+	} remove{path};
+	zyx::Database native(path);
+	native.open();
+	using Parameters = std::unordered_map<std::string, zyx::Value>;
+	const double nan = std::bit_cast<double>(UINT64_C(0x7ff8000000000042));
+	const double infinity = std::numeric_limits<double>::infinity();
+	for (const std::string label : {"Uni", "Key", "Idx", "Comp"}) {
+		SCOPED_TRACE(label);
+		const bool compound = label == "Key" || label == "Comp";
+		const bool constraint = label == "Uni" || label == "Key";
+		const std::string propertyList = compound ? "n.k,n.j" : "n.k";
+		const std::string target = " FOR (n:" + label + ")";
+		const auto ddl = label == "Uni" ? "CREATE CONSTRAINT cUni" + target + " REQUIRE n.k IS UNIQUE" :
+			label == "Key" ? "CREATE CONSTRAINT cKey" + target + " REQUIRE (n.k,n.j) IS NODE KEY" :
+			"CREATE INDEX i" + label + target + " ON (" + propertyList + ")";
+		auto defined = native.execute(ddl);
+		ASSERT_TRUE(defined.isSuccess()) << defined.getError();
+
+		std::vector<int64_t> ids;
+		for (const double value : {-0.0, +0.0, nan, infinity, 2.0}) {
+			auto inserted = native.execute("CREATE (n:" + label + " {k:$key,j:$second}) RETURN id(n)",
+				{{"key", value}, {"second", value == 0.0 ? -value : 3.0}});
+			if (!constraint && !std::isfinite(value)) {
+				ASSERT_FALSE(inserted.isSuccess());
+				EXPECT_NE(inserted.getError().find("reject non-finite"), std::string::npos);
+				ids.push_back(0); // No persisted row for this ordered-index key.
+				continue;
+			}
+			ASSERT_TRUE(inserted.isSuccess()) << inserted.getError();
+			ASSERT_TRUE(inserted.hasNext());
+			inserted.next();
+			ids.push_back(std::get<int64_t>(inserted.get(0)));
+		}
+
+		const std::string tail = " RETURN id(n),n.k,n.j ORDER BY id(n)";
+		const std::string pattern = "MATCH (n:" + label + " {k:$key" +
+			(compound ? ",j:$second" : "") + "})" + tail;
+		const std::string parameterWhere = "MATCH (n:" + label + ") WHERE n.k=$key" +
+			(compound ? " AND n.j=$second" : "") + tail;
+		const std::string literalWhere = "MATCH (n:" + label + ") WHERE n.k=0.0" +
+			(compound ? " AND n.j=0.0" : "") + tail;
+		const auto zeros = [&](auto &read, const std::string &query, const Parameters &parameters) {
+			auto result = read.execute(query, parameters);
+			ASSERT_TRUE(result.isSuccess()) << result.getError();
+			for (size_t i = 0; i < 2; ++i) {
+				ASSERT_TRUE(result.hasNext());
+				result.next();
+				EXPECT_EQ(std::get<int64_t>(result.get(0)), ids[i]);
+				EXPECT_EQ(std::bit_cast<uint64_t>(std::get<double>(result.get(1))),
+					std::bit_cast<uint64_t>(i == 0 ? -0.0 : +0.0));
+				EXPECT_EQ(std::bit_cast<uint64_t>(std::get<double>(result.get(2))),
+					std::bit_cast<uint64_t>(i == 0 ? +0.0 : -0.0));
+			}
+			EXPECT_FALSE(result.hasNext());
+		};
+		{
+			auto read = native.beginReadOnlyTransaction();
+			zeros(read, pattern, {{"key", -0.0}, {"second", +0.0}});
+			zeros(read, pattern, {{"key", +0.0}, {"second", -0.0}});
+			zeros(read, parameterWhere, {{"key", +0.0}, {"second", +0.0}});
+			zeros(read, literalWhere, {});
+			if (compound) {
+				zeros(read, "MATCH (n:" + label + ") WHERE n.k=0.0 AND n.j>=-1.0 AND n.j<=1.0" + tail, {});
+			}
+			auto noMatch = read.execute(pattern, {{"key", nan}, {"second", 3.0}});
+			ASSERT_TRUE(noMatch.isSuccess()) << noMatch.getError();
+			EXPECT_FALSE(noMatch.hasNext());
+			for (const size_t i : {3U, 4U}) {
+				if (i == 3 && !constraint) continue;
+				struct TraceScope {
+					TraceScope() {
+						debug::PerfTrace::reset();
+						debug::PerfTrace::setEnabled(true);
+					}
+					~TraceScope() {
+						debug::PerfTrace::setEnabled(false);
+						debug::PerfTrace::reset();
+					}
+				} trace;
+				const auto value = i == 3 ? infinity : 2.0;
+				auto one = read.execute(pattern, {{"key", value}, {"second", 3.0}});
+				ASSERT_TRUE(one.isSuccess()) << one.getError();
+				ASSERT_TRUE(one.hasNext());
+				one.next();
+				EXPECT_EQ(std::get<int64_t>(one.get(0)), ids[i]);
+				EXPECT_EQ(std::bit_cast<uint64_t>(std::get<double>(one.get(1))), std::bit_cast<uint64_t>(value));
+				EXPECT_FALSE(one.hasNext());
+				if (i == 4) {
+					const auto counters = debug::PerfTrace::snapshotAndReset();
+					const auto verified = counters.find("native_graph.read.index_candidate_verified_rows");
+					ASSERT_NE(verified, counters.end());
+					EXPECT_EQ(verified->second.totalValue, 1U);
+				}
+			}
+		}
+		if (label == "Key") {
+			{
+				auto write = native.beginTransaction();
+				auto changed = write.execute("MATCH (n:Key) WHERE id(n)=$id SET n.k=19.0 RETURN id(n)",
+					{{"id", ids.front()}});
+				ASSERT_TRUE(changed.isSuccess()) << changed.getError();
+				ASSERT_TRUE(changed.hasNext());
+				changed.next();
+				EXPECT_EQ(std::get<int64_t>(changed.get(0)), ids.front());
+				write.rollback();
+			}
+			native.close();
+			ASSERT_TRUE(native.openIfExists());
+			auto read = native.beginReadOnlyTransaction();
+			zeros(read, pattern, {{"key", +0.0}, {"second", +0.0}});
+		}
+	}
+	native.close();
 }

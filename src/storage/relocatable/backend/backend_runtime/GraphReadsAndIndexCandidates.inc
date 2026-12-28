@@ -311,6 +311,16 @@
 		return result;
 	}
 
+    namespace {
+        bool requiresFloatingEqualityScan(const PropertyValue &value) {
+            if (value.getType() != PropertyType::DOUBLE) return false;
+            const auto number = std::get<double>(value.getVariant());
+            // Exact index keys can split or normalize signed zeros. IEEE NaN
+            // equality cannot authenticate an indexed row, including itself.
+            return number == 0.0 || std::isnan(number);
+        }
+    }
+
 	std::optional<IndexCandidateBatch> RelocatableStorageBackend::findNativeNodeCandidatesByExactProperties(
 			const MetadataSnapshotPin &snapshot, const std::vector<std::string> &labels,
 			const std::vector<std::pair<std::string, PropertyValue>> &properties, size_t maximumNodes,
@@ -327,6 +337,11 @@
 		if (labels.size() != 1U || labels.front().empty() || properties.empty()) {
 			return std::nullopt;
 		}
+        if (std::ranges::any_of(properties, [](const auto &predicate) {
+            return requiresFloatingEqualityScan(predicate.second);
+        })) {
+            return std::nullopt;
+        }
 		if (session != nullptr) {
 			session->bind(snapshot);
 		}
@@ -1380,6 +1395,11 @@
 			return std::nullopt;
 		}
 		std::map<std::string, const PropertyValue *> prefix;
+        if (std::ranges::any_of(request.equality_prefix, [](const auto &predicate) {
+            return requiresFloatingEqualityScan(predicate.second);
+        })) {
+            return std::nullopt;
+        }
 		for (const auto &[name, value]: request.equality_prefix) {
 			if (name.empty() || name == request.range.key || !isIndexable(value) || !prefix.emplace(name, &value).second) {
 				return std::nullopt;
