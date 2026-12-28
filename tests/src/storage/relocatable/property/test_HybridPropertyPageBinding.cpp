@@ -332,6 +332,20 @@ TEST_F(HybridPropertyPhysicalReaderTest, ValidChecksumsDoNotAuthorizeForeignOwne
     std::array<std::byte, RSS_PAGE_SIZE> bytes{};
     ASSERT_EQ(io_->readAt(offset, bytes.data(), bytes.size()), bytes.size());
     const auto original = PageOwnerHeaderCodec::decode(std::span(bytes).first(RSS_PAGE_OWNER_HEADER_BYTES));
+    const auto syncAndVerifyBytes = [&](const PageOwnerHeader &header, bool cached){
+        const auto dirtyBefore = io_->bufferPoolStats().dirty_bytes;
+        const auto syncBefore = io_->stats().sync_calls;
+        if (cached) EXPECT_GE(dirtyBefore, RSS_PAGE_SIZE);
+        io_->sync();
+        EXPECT_EQ(io_->stats().sync_calls, syncBefore + 1);
+        EXPECT_EQ(io_->bufferPoolStats().dirty_bytes, 0U);
+        auto expected = bytes;
+        const auto encoded = PageOwnerHeaderCodec::encode(header);
+        std::copy(encoded.begin(), encoded.end(), expected.begin());
+        std::array<std::byte, RSS_PAGE_SIZE> persisted{};
+        ASSERT_EQ(io_->readAtUncached(offset, persisted.data(), persisted.size()), persisted.size());
+        ASSERT_EQ(persisted, expected);
+    };
     for (const bool cached : {false, true}) {
         if (cached) io_->enableBufferPool(64U * RSS_PAGE_SIZE);
         for (unsigned bad = 0; bad < 4; ++bad) {
@@ -341,9 +355,11 @@ TEST_F(HybridPropertyPhysicalReaderTest, ValidChecksumsDoNotAuthorizeForeignOwne
             if (bad == 2) header.generation = Generation(100);
             if (bad == 3) header.committed_lsn = LogSequenceNumber(3);
             writeFrame(header, std::span(bytes).subspan(RSS_PAGE_OWNER_HEADER_BYTES));
+            syncAndVerifyBytes(header, cached);
             EXPECT_THROW(reader.read(pin, PageId(41)), FormatException) << cached << "/" << bad;
         }
         writeFrame(original, std::span(bytes).subspan(RSS_PAGE_OWNER_HEADER_BYTES));
+        syncAndVerifyBytes(original, cached);
         EXPECT_EQ(reader.read(pin, PageId(41)).isPinned(), cached);
     }
 }
