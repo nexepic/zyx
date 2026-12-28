@@ -25,6 +25,7 @@
 #include "graph/storage/PwriteHelper.hpp"
 #include "graph/storage/StorageIO.hpp"
 #include "graph/storage/relocatable/cache/BufferPool.hpp"
+#include "graph/storage/relocatable/allocation/SharedPagePool.hpp"
 #include "graph/query/execution/PrepaidMemoryResource.hpp"
 
 namespace graph::storage {
@@ -1257,4 +1258,56 @@ TEST_F(BufferPoolTest, StorageIoPinsRetainTheirPoolAcrossDisableReplacementAndMo
     EXPECT_EQ(moved.bytes()[0], std::byte{1});
     moved = BufferPool::Pin{};
     EXPECT_FALSE(moved.isValid());
+}
+
+TEST_F(BufferPoolTest, CommittedSnapshotCopyPreservesAnOlderPinnedImage) {
+	open(1);
+	auto pool = createPool(1);
+	const BufferPoolPageKey key{0U, 1U};
+	auto old = pool->pinSnapshotPage(key, 10U, BufferPoolReadHint::BPRH_NORMAL);
+	ASSERT_TRUE(old.has_value());
+	ASSERT_EQ(old->bytes()[0], std::byte{1});
+
+	// Model a peer file write in the cache fixture. There is no database reader
+	// registration in this test.
+	BufferPool::PageBytes replacement{};
+	replacement.fill(std::byte{2});
+	ASSERT_EQ(static_cast<size_t>(portable_pwrite(write_fd_, replacement.data(), replacement.size(), 0)),
+			  replacement.size());
+	EXPECT_FALSE(pool->pinSnapshotPage(key, 11U, BufferPoolReadHint::BPRH_NORMAL));
+	pool->prefetchSnapshotPages(std::span(&key, 1), 11U, BufferPoolReadHint::BPRH_PREFETCH);
+	BufferPool::PageBytes bytes{};
+	ASSERT_EQ(pool->readSnapshotPage(key, 11U, bytes, BufferPoolReadHint::BPRH_NORMAL), bytes.size());
+	EXPECT_EQ(bytes, replacement);
+	EXPECT_EQ(old->bytes()[0], std::byte{1});
+	EXPECT_EQ(pool->stats().resident_bytes, RSS_BUFFER_POOL_PAGE_BYTES);
+	old.reset();
+
+	pool->prefetchSnapshotPages(std::span(&key, 1), 11U, BufferPoolReadHint::BPRH_PREFETCH);
+	const auto before = pool->stats().disk_read_bytes;
+	auto current = pool->pinSnapshotPage(key, 11U, BufferPoolReadHint::BPRH_NORMAL);
+	ASSERT_TRUE(current.has_value());
+	EXPECT_EQ(current->bytes()[0], std::byte{2});
+	EXPECT_EQ(pool->stats().disk_read_bytes, before);
+}
+
+TEST_F(BufferPoolTest, SnapshotRefreshDoesNotCertifyCorruptOwnerBytes) {
+	open(1);
+	auto pool = createPool(1);
+	const BufferPoolPageKey key{0U, 1U};
+	BufferPool::PageBytes bytes{};
+	ASSERT_EQ(pool->readSnapshotPage(key, 10U, bytes, BufferPoolReadHint::BPRH_NORMAL), bytes.size());
+	const PageOwnerHeader owner{PageId(1), 1U, PageOwnerKind::POK_ENTITY, 0U, 64U, Generation(1),
+							   LogSequenceNumber(11)};
+	auto damaged = PageOwnerHeaderCodec::encode(owner);
+	damaged[0] ^= std::byte{1};
+	std::ranges::copy(damaged, bytes.begin());
+	ASSERT_EQ(static_cast<size_t>(portable_pwrite(write_fd_, bytes.data(), bytes.size(), 0)), bytes.size());
+	const auto before = pool->stats().disk_read_bytes;
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		ASSERT_EQ(pool->readSnapshotPage(key, 11U, bytes, BufferPoolReadHint::BPRH_NORMAL), bytes.size());
+		EXPECT_THROW((void)PageOwnerHeaderCodec::decode(std::span(bytes).first(RSS_PAGE_OWNER_HEADER_BYTES)),
+					 FormatException);
+		EXPECT_EQ(pool->stats().disk_read_bytes, before + RSS_BUFFER_POOL_PAGE_BYTES);
+	}
 }

@@ -345,6 +345,7 @@ namespace graph::storage {
 		friend class RelocatableStorageBackend;
 		friend class RelocatableMetadataStore;
 		friend class BufferPool;
+		friend class SharedPagePoolAllocator;
 		// Saturation must be verified without issuing impractically large I/O.
 		friend class StorageIOTestAccess;
 		static void saturatingAdd(std::atomic<uint64_t> &counter, uint64_t value) noexcept;

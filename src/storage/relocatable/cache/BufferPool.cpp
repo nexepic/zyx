@@ -541,11 +541,93 @@ namespace graph::storage {
 		}
 	}
 
+    std::optional<BufferPool::Pin> BufferPool::pinSnapshotPage(BufferPoolPageKey key, uint64_t generation,
+                                                                BufferPoolReadHint hint) {
+        std::lock_guard lock(mutex_);
+        const auto found = entries_.find(key);
+        Entry* selected = nullptr;
+        if (found != entries_.end()) {
+            auto &entry = *found->second;
+            if (entry.dirty || entry.private_cow) return std::nullopt;
+            if (entry.snapshot_generation == generation) {
+#if defined(A760_LOOKUP_TRACE)
+                debug::PerfTrace::addValue("storage.buffer_pool.snapshot_hit_lookups", 1);
+#endif
+                selected = &recordHitLocked(key, entry);
+            } else {
+                if (entry.pin_count != 0) return std::nullopt;
+                eraseLocked(key, entry);
+                entries_.erase(found);
+            }
+        }
+        if (!selected) {
+            if (pinned_pages_ >= capacity_bytes_ / RSS_BUFFER_POOL_PAGE_BYTES)
+                return std::nullopt;
+            selected = &loadMissLocked(key, hint);
+            selected->snapshot_generation = generation;
+        }
+        auto &entry = *selected;
+        if (entry.pin_count++ == 0) ++pinned_pages_;
+        return Pin(this, key, false);
+    }
+
+    size_t BufferPool::readSnapshotPage(BufferPoolPageKey key, uint64_t generation,
+                                        std::span<std::byte, RSS_BUFFER_POOL_PAGE_BYTES> output,
+                                        BufferPoolReadHint hint) {
+        std::lock_guard lock(mutex_);
+        const auto found = entries_.find(key);
+        if (found != entries_.end() && (found->second->dirty || found->second->private_cow))
+            throw std::logic_error("committed snapshot overlaps a dirty or private page");
+        if (found != entries_.end() && found->second->snapshot_generation == generation) {
+#if defined(A760_LOOKUP_TRACE)
+            debug::PerfTrace::addValue("storage.buffer_pool.snapshot_hit_lookups", 1);
+#endif
+            auto &entry = recordHitLocked(key, *found->second);
+            std::copy_n(entry.bytes.begin(), entry.valid_bytes, output.begin());
+            return entry.valid_bytes;
+        }
+        if (found == entries_.end() && hint != BufferPoolReadHint::BPRH_SEQUENTIAL &&
+            pinned_pages_ < capacity_bytes_ / RSS_BUFFER_POOL_PAGE_BYTES) {
+            try {
+                auto &entry = loadMissLocked(key, hint);
+                entry.snapshot_generation = generation;
+                std::copy_n(entry.bytes.begin(), entry.valid_bytes, output.begin());
+                return entry.valid_bytes;
+            } catch (const query::execution::detail::ResourceAdmissionDenied &) {
+                // Preserve the ordinary copy-read admission fallback.
+            }
+        }
+        // The caller already owns this page buffer. A conflicting pin can
+        // retain the original cache entry without admitting a second frame.
+        ++misses_;
+        const auto bytes = io_.readAtUncached(key.page_offset, output.data(), output.size());
+        disk_read_bytes_ += bytes;
+        if (bytes == output.size() && found != entries_.end() && !found->second->pin_count &&
+            hint != BufferPoolReadHint::BPRH_SEQUENTIAL) {
+            std::copy(output.begin(), output.end(), found->second->bytes.begin());
+            found->second->valid_bytes = bytes;
+            found->second->snapshot_generation = generation;
+            promoteLocked(key, *found->second);
+        }
+        return bytes;
+    }
+
+    void BufferPool::prefetchSnapshotPages(std::span<const BufferPoolPageKey> keys, uint64_t generation,
+                                          BufferPoolReadHint hint) {
+        for (const auto key : keys) {
+            if (auto pinned = pinSnapshotPage(key, generation, hint)) {
+                std::lock_guard lock(mutex_);
+                entries_.at(key)->prefetched = true;
+                ++prefetch_requests_;
+            }
+        }
+    }
+
 	void BufferPool::flush() {
         std::lock_guard lock(mutex_);
         while (dirty_head_) {
             debug::PerfTrace::addValue("storage.buffer_pool.flush_visited_entries", 1);
-            flushEntryLocked(*dirty_head_, dirty_head_->key.page_offset);
+            flushEntryLocked(*dirty_head_, dirty_head_->writeback_offset);
         }
     }
 
@@ -606,16 +688,22 @@ namespace graph::storage {
 	BufferPool::Entry &BufferPool::loadLocked(BufferPoolPageKey key, BufferPoolReadHint hint) {
 		debug::StaticPerfTimer lookupTimer(debug::StaticPerfLabel{"storage.buffer_pool.load_locked"});
 		const auto existing = entries_.find(key);
-		if (existing != entries_.end()) {
-			++hits_;
-			debug::PerfTrace::addValue("storage.buffer_pool.hits", 1);
-			if (existing->second->prefetched) {
-				++prefetch_hits_;
-				existing->second->prefetched = false;
-			}
-			promoteLocked(key, *existing->second);
-			return *existing->second;
-		}
+        if (existing != entries_.end()) return recordHitLocked(key, *existing->second);
+        return loadMissLocked(key, hint);
+    }
+
+    BufferPool::Entry &BufferPool::recordHitLocked(BufferPoolPageKey key, Entry &entry) {
+        ++hits_;
+        debug::PerfTrace::addValue("storage.buffer_pool.hits", 1);
+        if (entry.prefetched) {
+            ++prefetch_hits_;
+            entry.prefetched = false;
+        }
+        promoteLocked(key, entry);
+        return entry;
+    }
+
+    BufferPool::Entry &BufferPool::loadMissLocked(BufferPoolPageKey key, BufferPoolReadHint hint) {
 		++misses_;
 		debug::PerfTrace::addValue("storage.buffer_pool.misses", 1);
 		ensureCapacityLocked(RSS_BUFFER_POOL_PAGE_BYTES);
@@ -655,7 +743,7 @@ namespace graph::storage {
                     try { admitLocked(key, *stored->second); }
                     catch (...) { offsets_.erase(offset); throw; }
                 } catch (...) { entries_.erase(stored); throw; }
-                stored->second->key = key;
+                stored->second->writeback_offset = key.page_offset;
                 resident_bytes_ += RSS_BUFFER_POOL_PAGE_BYTES;
                 return *stored->second;
             } catch (const query::execution::detail::ResourceAdmissionDenied &) {
@@ -748,6 +836,7 @@ namespace graph::storage {
 	}
 
     void BufferPool::markDirtyLocked(Entry &entry) noexcept {
+        entry.snapshot_generation = 0;
         if (entry.dirty) return;
         entry.dirty = true;
         entry.dirty_next = dirty_head_;
