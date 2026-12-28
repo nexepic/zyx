@@ -331,7 +331,66 @@
 							filterScan != nullptr && (!filterScan->getPropertyPredicates().empty() ||
 													  !filterScan->getRangePredicates().empty() ||
 													  filterScan->getCompositeEquality().has_value());
-					const bool forwardsDirectColumns = columnReceiver && columnReceiver->filterOwner == &op;
+					                    if (state.task.a806_filter == &op && filterScan && !columnReceiver &&
+                        !hasIndexableScanShape && filterScan->getParameterPropertyPredicates().empty() &&
+                        filterScan->getLabels().size() == 1 && !filterScan->getLabels().front().empty()) {
+                        const auto *eq = dynamic_cast<const expressions::BinaryOpExpression *>(filter.getPredicate().get());
+                        if (eq && eq->getOperator() == expressions::BinaryOperatorType::BOP_EQUAL) {
+                            const auto *field = dynamic_cast<const expressions::VariableReferenceExpression *>(eq->getLeft());
+                            const auto *param = dynamic_cast<const expressions::ParameterExpression *>(eq->getRight());
+                            if (field && param && field->hasProperty() &&
+                                field->getVariableName() == filterScan->getVariable()) {
+                                const auto &parameters = state.shared.context->parameters;
+                                const auto value = parameters.find(param->getParameterName());
+                                if (value != parameters.end() && value->second.getType() == PropertyType::INTEGER) {
+                                        const storage::A808CachedUniqueRequest request{
+                                            filterScan->getLabels().front(), field->getPropertyName(), [&]{ checkGuardNow(state); }};
+                                        struct RestoreCacheProbe {
+                                            const storage::A808CachedUniqueRequest *old;
+                                            ~RestoreCacheProbe(){ storage::a808_cached_unique_request = old; }
+                                        } restoreCache{std::exchange(storage::a808_cached_unique_request, &request)};
+                                    const bool eligible = [&] {
+                                        struct RestoreProbe {
+                                            bool old;
+                                            ~RestoreProbe(){ graph::storage::a807_eligibility_probe = old; }
+                                        } restore{std::exchange(graph::storage::a807_eligibility_probe, true)};
+                                        return state.shared.snapshot.supportsNativeExactNodeCandidates();
+                                    }();
+                                    if (eligible) {
+                                    checkGuardNow(state);
+                                    MaterializedByteReservation requestCharge(&state.shared.materialized_budget);
+                                    requestCharge.set(sizeof(std::pair<std::string, PropertyValue>) +
+                                        field->getPropertyName().size() + 1);
+                                    const std::vector<std::pair<std::string, PropertyValue>> predicates{
+                                        {field->getPropertyName(), value->second}};
+                                    const std::vector<std::pair<std::string, PropertyValue>> noParameters;
+                                    size_t count = 0;
+                                    std::unordered_set<uint64_t> seen;
+                                    MaterializedByteReservation seenBytes(&state.shared.materialized_budget);
+                                    const auto callback = [&](const storage::IndexCandidateBatch &batch) {
+                                        return visitIndexedCandidateBatch(batch, *filterScan, predicates,
+                                            noParameters, count, seen, seenBytes, state,
+                                            [&](LogicalPlanReadRow row) {
+                                                return acceptFilteredRow(std::move(row),
+                                                    MaterializedByteReservation(&state.shared.materialized_budget));
+                                            });
+                                    };
+                                    struct Restore { bool old; ~Restore(){ graph::storage::a806_unique_only = old; } }
+                                        restore{std::exchange(graph::storage::a806_unique_only, true)};
+                                    const auto result = state.shared.snapshot.visitNodeCandidatesByExactProperties(
+                                        filterScan->getLabels(), predicates, state.shared.bounds.maximum_node_records,
+                                        state.shared.bounds.maximum_property_entries,
+                                        std::min(state.shared.bounds.maximum_candidate_bytes,
+                                            std::max<size_t>(1U, state.shared.materialized_budget.available()/2U)),
+                                        callback);
+                                    if (result.has_value()) return *result;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    const bool forwardsDirectColumns = columnReceiver && columnReceiver->filterOwner == &op;
 
 					if (filterScan && !hasIndexableScanShape && !columnReceiver) {
 						const auto emit = [&](LogicalPlanReadRow row) {

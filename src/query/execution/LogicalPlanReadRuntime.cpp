@@ -1,4 +1,7 @@
+#include "query/execution/MandatoryFilter.hpp"
 #include "graph/storage/LogicalGraphNodeScan.hpp"
+#include <cstdlib>
+namespace graph::storage { extern thread_local bool a806_unique_only; extern thread_local bool a807_eligibility_probe; }
 #include <exception>
 #include "graph/utils/AdmissionPmrContainers.hpp"
 #ifndef ZYX_EXPERIMENTAL_STREAMING_COUNT
@@ -217,6 +220,20 @@ namespace graph::query::execution {
 			ExecutionSharedState shared{snapshot, bounds, context, allowDeferredEntityRefs,
 				allowCrossRowEntityBatches, residentOutputBatchBytes, mutationSelection ? &root : nullptr};
 			ExecutionState state{shared, {}};
+            if (!mutationSelection && context) {
+                const auto *enabled = std::getenv("ZYX_A806_EXPERIMENT");
+                const auto *project = dynamic_cast<const logical::LogicalProject *>(&root);
+                if (enabled && std::string_view(enabled) == "1" && project && !project->isDistinct() &&
+                    project->getItems().size() == 1) {
+                    const auto &item = project->getItems().front();
+                    const auto *ref = dynamic_cast<const expressions::VariableReferenceExpression *>(item.expression.get());
+                    if (ref && ref->hasProperty() && std::string_view(item.alias) ==
+                        ref->getVariableName() + "." + ref->getPropertyName() &&
+                        root.getChildren().size() == 1 &&
+                        dynamic_cast<const logical::MandatoryStandaloneMatchFilter *>(root.getChildren().front()))
+                        state.task.a806_filter = root.getChildren().front();
+                }
+            }
 			// A top-level property projection consumes at most one row per
 			// traversal edge. Only that shape can budget target lookahead
 			// from the number of edges already examined.

@@ -1,4 +1,5 @@
 #include "graph/debug/RssActivity.hpp"
+#include "query/execution/MandatoryFilter.hpp"
 /**
  * @file RelocatableStorageBackend.cpp
  * @brief File-owning implementation of the relocatable logical read backend.
@@ -8,6 +9,7 @@
  **/
 
 #include "graph/storage/relocatable/backend/RelocatableStorageBackend.hpp"
+namespace graph::storage { thread_local bool a806_unique_only = false; }
 #include "storage/relocatable/backend/QueryScratchDiskBudget.hpp"
 #include "storage/relocatable/backend/AdmittedMutationInput.hpp"
 #include "graph/storage/detail/PropertyDecodeWorkspace.hpp"

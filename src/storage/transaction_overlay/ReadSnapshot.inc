@@ -999,8 +999,16 @@
 			return result;
 		}
 
+        [[nodiscard]] bool allowsA807UniqueLookup() const {
+            return overlay_.transaction_.state() == LogicalGraphTransactionState::LGTTS_ACTIVE &&
+                   overlay_.transaction_.isReadOnly() && overlay_.logical_revision_ == 0U &&
+                   overlay_.baseSnapshot().hasImmutableReadIdentity() &&
+                   overlay_.baseSnapshot().supportsNativeExactNodeCandidates();
+        }
+
 		[[nodiscard]] bool supportsNativeExactNodeCandidates() const override {
 			requireActive();
+            if (a807_eligibility_probe) return allowsA807UniqueLookup();
 			return overlay_.baseSnapshot().supportsNativeExactNodeCandidates();
 		}
 
@@ -1069,6 +1077,11 @@
 			size_t maximumNodes, size_t maximumPropertyEntries, size_t maximumCandidateBytes,
 			const IndexCandidateBatchVisitor &visitor) const override {
 			requireActive();
+            if (a806_unique_only) {
+                if (!allowsA807UniqueLookup()) return std::nullopt;
+                return overlay_.baseSnapshot().visitNodeCandidatesByExactProperties(
+                    labels, properties, maximumNodes, maximumPropertyEntries, maximumCandidateBytes, visitor);
+            }
 			if (!supportsNativeExactNodeCandidates()) return std::nullopt;
 			return visitMergedCandidates(labels, properties, nullptr, maximumNodes, maximumPropertyEntries,
 				maximumCandidateBytes, visitor, [&](size_t bytes, const auto &callback) {

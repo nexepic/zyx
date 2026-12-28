@@ -1,3 +1,4 @@
+#include "query/execution/MandatoryFilter.hpp"
 /**
  * @file LogicalPlanBuilder.cpp
  * @brief Builds logical operator trees from analyzed QueryAST structures.
@@ -498,6 +499,8 @@ std::unique_ptr<LogicalOperator> LogicalPlanBuilder::buildMatch(
 			std::move(input), std::move(patternOp), requiredVariables);
 	}
 
+    const bool standaloneMandatory = !clause.optional && !input && clause.patterns.size() == 1 &&
+        clause.patterns.front().pathVariable.empty() && clause.patterns.front().element.chain.empty();
 	// Regular MATCH
 	for (const auto& part : clause.patterns) {
 		PatternElementAST element = materializeAnonymousMatchVariables(part.element, next_anonymous_variable_);
@@ -534,7 +537,12 @@ std::unique_ptr<LogicalOperator> LogicalPlanBuilder::buildMatch(
 
 	// Apply WHERE
 	if (clause.where) {
+        if (standaloneMandatory && dynamic_cast<const LogicalNodeScan *>(input.get())) {
+            input = std::make_unique<graph::query::logical::MandatoryStandaloneMatchFilter>(
+                std::move(input), clause.where);
+        } else {
 		input = std::make_unique<LogicalFilter>(std::move(input), clause.where);
+        }
 	}
 
 	return input;

@@ -1,3 +1,8 @@
+#include "query/execution/MandatoryFilter.hpp"
+namespace graph::storage {
+thread_local const A808CachedUniqueRequest *a808_cached_unique_request = nullptr;
+thread_local const std::function<void()> *a822_catalog_checkpoint = nullptr;
+}
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 #include "graph/storage/LogicalGraphJointPropertyRead.hpp"
 #include "graph/storage/relocatable/property/BudgetedPresenceScope.hpp"
@@ -456,7 +461,48 @@ namespace graph::storage {
 																					   maximumNodes, maximumPropertyEntries, &read_session_);
 			}
 
-			[[nodiscard]] bool supportsNativeExactNodeCandidates() const override { return true; }
+			[[nodiscard]] bool supportsNativeExactNodeCandidates() const override {
+                const auto *request = graph::storage::a808_cached_unique_request;
+                if (!request) return true;
+                const auto label = read_session_.nodeLabelToken(request->label);
+                const auto property = read_session_.propertyToken(request->property);
+                const auto *definitions = read_session_.constraintDefinitions(std::numeric_limits<size_t>::max());
+                if (!label || !*label || !property || !*property || !definitions) {
+                    if (request->attempted) return request->proof.has_value() &&
+                        request->proofSnapshot == &snapshot_.metadataSnapshot();
+                    request->attempted = true;
+                    if (!utils::OwnedAllocationScope::active() || !utils::OwnedAllocationScope::owner()) return false;
+                    const auto &pin = snapshot_.metadataSnapshot();
+                    struct RestoreCheckpoint {
+                        const std::function<void()> *old;
+                        ~RestoreCheckpoint() { a822_catalog_checkpoint = old; }
+                    } restore{std::exchange(a822_catalog_checkpoint, &request->checkpoint)};
+                    request->checkpoint();
+                    debug::PerfTrace::addValue("a822.catalog_probe", 1);
+                    try {
+                    const auto token = backend_.system_catalog_->findSchemaToken(
+                        pin, SystemCatalogSchemaTokenKind::SCSTK_LABEL, request->label);
+                    if (!token) return false;
+                    request->proof = backend_.system_catalog_->findConstraintDefinitionBySchema(
+                        pin, ConstraintDefinitionEntityKind::CDEK_NODE, ConstraintDefinitionKind::CDK_UNIQUE,
+                        *token, std::span<const std::string>(&request->property, 1),
+                        ConstraintDefinitionPropertyType::CDPT_NONE);
+                    request->checkpoint();
+                    if (!request->proof) return false;
+                    request->proofSnapshot = &pin;
+                    return true;
+                    } catch (const A822ProbeDepthBound &) {
+                        debug::PerfTrace::addValue("a822.catalog_bound_fallback", 1);
+                        return false;
+                    }
+                }
+                return std::ranges::any_of(*definitions, [&](const ConstraintDefinition &definition) {
+                    return definition.entity_kind == ConstraintDefinitionEntityKind::CDEK_NODE &&
+                        definition.kind == ConstraintDefinitionKind::CDK_UNIQUE &&
+                        definition.schema_token_id == **label && definition.property_names.size() == 1 &&
+                        std::string_view(definition.property_names.front()) == request->property;
+                });
+            }
 			[[nodiscard]] std::optional<bool> visitNodeCandidatesByExactProperties(
 					const std::vector<std::string> &labels,
 					const std::vector<std::pair<std::string, PropertyValue>> &properties, size_t maximumNodes,
