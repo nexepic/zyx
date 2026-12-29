@@ -1757,9 +1757,14 @@
 			if (!supportsAdjacencyReferenceBufferAdmission()) throw std::logic_error("overlay reference admission is unavailable");
 			if (!admission) throw std::invalid_argument("overlay reference admission callback must not be empty");
 			const auto guarded = guardReadAdmission(admission);
-			if (overlay_.logical_revision_ == 0U && overlay_.baseSnapshot().supportsAdjacencyReferenceBufferAdmission())
-				return overlay_.baseSnapshot().scanAdjacentEdgeRefsWithBufferAdmission(nodeId, direction,
-					std::move(continuation), maximumRecords, guarded);
+			if (overlay_.logical_revision_ == 0U && overlay_.baseSnapshot().supportsAdjacencyReferenceBufferAdmission()) {
+                // Only this existing direct, guarded base-read route may certify the actual immutable pin.
+                const auto *reuse=QueryAdjacencyReuse::current;
+                QueryAdjacencyReuse::ScopedBasePermit permit(reuse && reuse->enabled
+                    && overlay_.transaction_.isReadOnly() && overlay_.baseSnapshot().hasImmutableReadIdentity());
+                return overlay_.baseSnapshot().scanAdjacentEdgeRefsWithBufferAdmission(nodeId, direction,
+                    std::move(continuation), maximumRecords, guarded);
+            }
 			return scanAdjacentEdgeRefsImpl(nodeId, direction, continuation, maximumRecords, guarded);
 		}
 

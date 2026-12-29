@@ -89,6 +89,41 @@ namespace graph::storage {
 		return state_->index->nextRangeCursor(*state_, boundaryKeyAdmission);
 	}
 
+    bool BTreeIndex::RangeCursor::canRetainQueryLeaf() const noexcept {
+        return state_ && state_->leaf.has_value() && !state_->fixed && !state_->fixed_key_width
+            && !state_->previous_leaf_last_key.has_value() && !state_->exhausted
+            && state_->traversal.size() <= 1U;
+    }
+    bool BTreeIndex::RangeCursor::resetWithinCertifiedLeaf(const MetadataSnapshotPin &snapshot,
+            std::span<const std::byte> lowerBound, size_t maximumEntries) {
+        if (!canRetainQueryLeaf() || state_->snapshot != &snapshot || !snapshot.isValid() || maximumEntries == 0U)
+            return false;
+        if (!state_->traversal.empty()) {
+            const auto &step=state_->traversal.back();
+            if (step.child_index > step.entries.size()) return false;
+            if (step.child_index != 0U) {
+                if (lessKey(lowerBound,step.entries[step.child_index-1U].key)) return false;
+            } else if (step.parent_lower_inclusive && lessKey(lowerBound,*step.parent_lower_inclusive)) return false;
+            if (step.child_index < step.entries.size()) {
+                if (!lessKey(lowerBound,step.entries[step.child_index].key)) return false;
+            } else if (step.parent_upper_exclusive && !lessKey(lowerBound,*step.parent_upper_exclusive)) return false;
+        }
+        const auto pos=std::lower_bound(state_->entries.begin(),state_->entries.end(),lowerBound,
+            [](const BTreePageEntry &entry,std::span<const std::byte> key){return lessKey(entry.key,key);});
+        state_->entry_index=static_cast<size_t>(pos-state_->entries.begin());
+        state_->emitted=0U;
+        state_->maximum_entries=maximumEntries;
+        return true;
+    }
+    const BTreePageEntry *BTreeIndex::RangeCursor::nextBorrowedForQuery(
+            const std::function<void(size_t)> &boundaryKeyAdmission) {
+        if (!state_ || !state_->index || !state_->snapshot || state_->fixed_key_width)
+            throwBTreeIndexError(FormatError::FERR_INVALID_STATE,"query-local ordinary cursor has no valid state");
+        if (!state_->index->prepareRangeCursorNext(*state_,boundaryKeyAdmission)) return nullptr;
+        const auto *result=&state_->entries[state_->entry_index];
+        ++state_->entry_index;++state_->emitted;
+        return result;
+    }
     size_t BTreeIndex::RangeCursor::fixedKeyWidth() const noexcept {
         return state_ ? state_->fixed_key_width : 0U;
     }
