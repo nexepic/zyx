@@ -1,6 +1,20 @@
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 #include <exception>
+#include <cstdlib>
+#include <cstdio>
+#include <array>
+#include <cstdint>
 #include "graph/utils/AdmissionPmrContainers.hpp"
+// A977 experimental/test-only compact non-equality Join. Ordinary release
+// artifacts compile the original operators, not a runtime-disabled branch.
+#ifndef ZYX_EXPERIMENTAL_COMPACT_JOIN
+#define ZYX_EXPERIMENTAL_COMPACT_JOIN 0
+#endif
+#if ZYX_EXPERIMENTAL_COMPACT_JOIN || defined(ZYX_ENABLE_STORAGE_TEST_HOOKS)
+#define ZYX_BUILD_COMPACT_JOIN_PATH 1
+#else
+#define ZYX_BUILD_COMPACT_JOIN_PATH 0
+#endif
 #ifndef ZYX_EXPERIMENTAL_STREAMING_COUNT
 #define ZYX_EXPERIMENTAL_STREAMING_COUNT 0
 #endif

@@ -69,6 +69,20 @@
 						return true;
 					}
 
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+                    const auto *compact = state.task.compact_join_receiver;
+                    const auto exactRef = [](const LogicalPlanReadRow &r,const std::string &v) -> const storage::EntityRef * {
+                        const auto i=r.values.find(v);
+                        if(r.values.size()!=1U||i==r.values.end()||!r.property_cache.empty()||!r.entity_metadata_cache.empty()||
+                            !r.complete_entity_property_cache.empty()||!r.path_cache.empty())return nullptr;
+                        auto ref=std::get_if<storage::EntityRef>(&i->second);
+                        return ref&&!ref->is_edge?ref:nullptr;
+                    };
+                    bool compactActive=compact&&compact->owner==&op&&sharedColumns.empty()&&leftColumns.size()==1&&rightColumns.size()==1&&
+                        std::ranges::all_of(rightRows.values(),[&](const auto&r){checkGuard(state);return exactRef(r,rightColumns.front())!=nullptr;})&&
+                        compact->prepare(rightRows.size(),leftColumns.front(),rightColumns.front());
+                    bool compactStarted=false;
+#endif
 					bool stoppedByVisitor = false;
 					const bool leftCompleted = visitOperator(*left, state, [&](LogicalPlanReadRow row) {
 						MaterializedByteReservation leftReservation(&state.shared.materialized_budget);
@@ -83,6 +97,30 @@
 							checkGuard(state);
 							const LogicalPlanReadRow &rightRow = rightRows.values()[rightIndex];
 							const bool lastCandidate = rightIndex == candidates->second.back();
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+                            if(compactActive){
+                                const auto *lref=exactRef(normalizedLeft,leftColumns.front());
+                                const auto *rref=exactRef(rightRow,rightColumns.front());
+                                if(!lref||!rref){
+                                    if(compactStarted)throw std::logic_error("compact join lost its qualified native row");
+                                    compactActive=false;
+                                }else{
+                                    // Last candidate consumes the original left owner. Copy the
+                                    // value before releasing real ownership, not a dangling reference.
+                                    const auto ln=*lref,rn=*rref;
+                                    if(lastCandidate){normalizedLeft={};leftReservation.reset();}
+                                    const auto handled=compact->accept(ln,rn,rightIndex,rightIndex==candidates->second.front());
+                                    if(handled){
+                                        compactStarted=true;
+                                        if(!*handled){stoppedByVisitor=true;return false;}
+                                        continue;
+                                    }
+                                    // Decline is only legal on the first candidate before key reads.
+                                    if(compactStarted||lastCandidate)throw std::logic_error("compact join declined after use");
+                                    compactActive=false;
+                                }
+                            }
+#endif
 							MaterializedByteReservation outputReservation(&state.shared.materialized_budget);
 							if (lastCandidate) {
 								outputReservation.absorb(std::move(leftReservation));

@@ -120,7 +120,19 @@
 			std::span<const std::string_view> fields;
 		};
 
-		struct ExecutionTaskState {
+		// A975 isolated opt-in transport; consumer lifetime is scoped to the
+        // original Filter prefetch invocation. No borrowed entity escapes.
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+        struct CompactJoinReceiver {
+            const logical::LogicalOperator *owner = nullptr;
+            std::function<bool(size_t,const std::string &,const std::string &)> prepare;
+            std::function<std::optional<bool>(storage::EntityRef,storage::EntityRef,size_t,bool)> accept;
+        };
+#endif
+        struct ExecutionTaskState {
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+            const CompactJoinReceiver *compact_join_receiver = nullptr;
+#endif
             const BorrowedPatternNode *borrowed_pattern_node = nullptr;
 			const CertifiedFilterDemand *certified_filter_demand = nullptr;
 			const logical::LogicalOperator *one_hop_projection_input = nullptr;
