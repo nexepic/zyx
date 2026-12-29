@@ -1,3 +1,4 @@
+#include "graph/storage/relocatable/adjacency/QueryAdjacencyReuse.hpp"
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 /**
  * @file LogicalGraphTransactionOverlay.cpp
