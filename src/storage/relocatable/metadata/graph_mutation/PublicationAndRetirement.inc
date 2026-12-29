@@ -968,9 +968,23 @@
 		// Stamp semantic owner changes, not every owner sharing a rewritten page.
 		// Empty results retain a directory tombstone so absence cannot erase ABA
 		// evidence for a concurrently staged blind write.
-		auto changedOwners = derivedState.changed_property_owners;
-		std::ranges::sort(changedOwners);
-		changedOwners.erase(std::unique(changedOwners.begin(), changedOwners.end()), changedOwners.end());
+        // Canonical input is a const view of the same sealed derived state
+        // through all synchronous consumers. Noncanonical inputs retain the
+        // preexisting copy, sort and deduplicate behavior.
+        utils::OwnedHeapReservation fallbackOwnerCredit(utils::OwnedAllocationScope::owner());
+        std::optional<std::vector<EntityPropertyKey>> canonicalFallback;
+        std::span<const EntityPropertyKey> changedOwners(derivedState.changed_property_owners);
+        if (!std::ranges::is_sorted(changedOwners) ||
+            std::ranges::adjacent_find(changedOwners) != changedOwners.end()) {
+            fallbackOwnerCredit.set(detail::changedOwnerVectorBytes(derivedState.changed_property_owners.size()));
+            canonicalFallback.emplace(derivedState.changed_property_owners);
+            if(utils::detail::standardVectorHeapBufferBytes(*canonicalFallback)!=fallbackOwnerCredit.bytes())
+                throw std::logic_error("changed Property owner publication copy exceeded audited capacity");
+            std::ranges::sort(*canonicalFallback);
+            canonicalFallback->erase(std::unique(canonicalFallback->begin(),canonicalFallback->end()),canonicalFallback->end());
+            changedOwners = *canonicalFallback;
+        }
+        debug::PerfTrace::addValue("native_graph.write.borrowed_changed_owner_intent",canonicalFallback?0:1);
 		std::ranges::sort(upsertedEntityProperties, {}, &EntityPropertyLocation::key);
 		const auto hybridOwners = std::span(hybridChangedOwners.keys).first(hybridChangedOwners.count);
 		for (auto &location : upsertedEntityProperties) {

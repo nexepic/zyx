@@ -1,3 +1,4 @@
+#include "ChangedPropertyPlanOwners.hpp"
 /**
  * @file EntityPageStore.cpp
  * @brief Snapshot-safe Node and Edge persistence on fixed relocatable pages.
@@ -718,16 +719,24 @@ namespace graph::storage {
 			fail(FormatError::FERR_INVALID_HEADER,
 				 "native Entity page batch requires one metadata domain and valid Property-pool allocation options");
 		}
+        utils::OwnedHeapReservation intentOwnerCredit(utils::OwnedAllocationScope::owner(),
+            utils::detail::standardContainerProxyBytes());
 		PropertyLargeValueDerivedStatePlan derivedState = planPropertyLargeValueDerivedState(
 				snapshot, propertyPlans, propertyRoots, propertyOptions, checkpointLsn);
+        size_t totalOwners=derivedState.state.changed_property_owners.size();
+        for(const auto &plan:propertyPlans)
+            detail::visitChangedPropertyPlanOwners(plan,[&](EntityPropertyKey){detail::incrementChangedOwnerCount(totalOwners);});
+        if(!derivedState.state.changed_property_owners.empty())
+            throw std::logic_error("property large-value planner unexpectedly allocated changed Owner intent");
+        detail::reserveChangedOwners(derivedState.state.changed_property_owners,totalOwners,intentOwnerCredit);
 		// This overload accepts logical Entity and Property operations directly,
 		// so carry their intent alongside any planned large-value derived state.
 		derivedState.state.graph_revision_change = !mutations.empty() || !appends.empty() || !newPools.empty();
 		for (const auto &plan : propertyPlans) {
-			if (plan.kind != EntityPropertyRootMutationPlanKind::EPRMPK_NO_CHANGE) {
+			detail::visitChangedPropertyPlanOwners(plan, [&](EntityPropertyKey key) {
 				derivedState.state.graph_revision_change = true;
-				derivedState.state.changed_property_owners.push_back(plan.key);
-			}
+				derivedState.state.changed_property_owners.push_back(key);
+			});
 		}
 		return applyNativeGraphBatchTransaction(snapshot, mutations, appends, newPools, propertyPlans, propertyRoots,
 												propertyOptions, auxiliaryPages, derivedState.state, derivedState.preparer,
@@ -1644,6 +1653,9 @@ namespace graph::storage {
 		std::vector<NativeGraphPropertyPageReplacementMaterialization> publishedProperties;
 		std::vector<NativeGraphPropertyPageBatchMaterialization> publishedPropertyPageBatches;
 		std::set<SegmentId> preparedPropertyPageBatches;
+        utils::OwnedHeapReservation emptyOwnerCredit(utils::OwnedAllocationScope::owner(),
+            utils::detail::standardContainerProxyBytes());
+        utils::OwnedHeapReservation supplementOwnerCredit(utils::OwnedAllocationScope::owner());
 		NativeGraphDerivedStateMutation noDerivedState{};
 		std::optional<NativeGraphDerivedStateMutation> supplementedState;
 		const bool entityChange = !mutations.empty() || !appends.empty() || !newPools.empty();
@@ -1655,9 +1667,10 @@ namespace graph::storage {
 				std::ranges::find(derivedState->changed_property_owners, key) == derivedState->changed_property_owners.end();
 		};
 		for (const auto &plan : propertyPlans) {
-			if (plan.kind != EntityPropertyRootMutationPlanKind::EPRMPK_NO_CHANGE &&
-				(derivedState == nullptr || !derivedState->graph_revision_change || lacksOwner(plan.key)))
-				needsSupplement = true;
+			detail::visitChangedPropertyPlanOwners(plan, [&](EntityPropertyKey key) {
+				if (derivedState == nullptr || !derivedState->graph_revision_change || lacksOwner(key))
+					needsSupplement = true;
+			});
 		}
 		for (const auto &mutation : mutations) {
 			for (const auto id : mutation.erased_node_ids)
@@ -1665,9 +1678,25 @@ namespace graph::storage {
 			for (const auto id : mutation.erased_edge_ids)
 				if (lacksOwner({EntityPropertyOwnerKind::EPOK_EDGE, id})) needsSupplement = true;
 		}
-		if (needsSupplement && derivedState != nullptr) supplementedState.emplace(*derivedState);
+        if (needsSupplement && derivedState != nullptr) {
+            // std::vector copy allocates exactly source.size() per the
+            // audited container model, while the source remains alive.
+            supplementOwnerCredit.set(detail::changedOwnerVectorBytes(derivedState->changed_property_owners.size()));
+            supplementedState.emplace(*derivedState);
+            if (utils::detail::standardVectorHeapBufferBytes(supplementedState->changed_property_owners)!=supplementOwnerCredit.bytes())
+                throw std::logic_error("supplemented changed Property owner copy exceeded audited capacity");
+        }
 		NativeGraphDerivedStateMutation &intent = supplementedState ? *supplementedState : noDerivedState;
 		if (needsSupplement) {
+            size_t totalOwners=intent.changed_property_owners.size();
+            for(const auto &mutation:mutations) {
+                for(auto id:mutation.erased_node_ids) {static_cast<void>(id);detail::incrementChangedOwnerCount(totalOwners);}
+                for(auto id:mutation.erased_edge_ids) {static_cast<void>(id);detail::incrementChangedOwnerCount(totalOwners);}
+            }
+            for(const auto &plan:propertyPlans)
+                detail::visitChangedPropertyPlanOwners(plan,[&](EntityPropertyKey){detail::incrementChangedOwnerCount(totalOwners);});
+            detail::reserveChangedOwners(intent.changed_property_owners,totalOwners,
+                supplementedState ? supplementOwnerCredit : emptyOwnerCredit);
 			intent.graph_revision_change = intent.graph_revision_change || entityChange;
 			const auto addOwner = [&](EntityPropertyKey key) {
 				intent.changed_property_owners.push_back(key);
@@ -1677,10 +1706,10 @@ namespace graph::storage {
 				for (const auto id : mutation.erased_edge_ids) addOwner({EntityPropertyOwnerKind::EPOK_EDGE, id});
 			}
 			for (const auto &plan : propertyPlans) {
-				if (plan.kind != EntityPropertyRootMutationPlanKind::EPRMPK_NO_CHANGE) {
+				detail::visitChangedPropertyPlanOwners(plan, [&](EntityPropertyKey key) {
 					intent.graph_revision_change = true;
-					addOwner(plan.key);
-				}
+					addOwner(key);
+				});
 			}
 			std::ranges::sort(intent.changed_property_owners);
 			intent.changed_property_owners.erase(
