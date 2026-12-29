@@ -1,3 +1,4 @@
+#include "../entity/ChangedPropertyPlanOwners.hpp"
 #include "graph/storage/relocatable/entity/ScanMembershipPublication.hpp"
 /**
  * @file RelocatableMetadataStoreGraphMutation.cpp

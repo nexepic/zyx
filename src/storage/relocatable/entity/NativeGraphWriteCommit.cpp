@@ -1,3 +1,5 @@
+#include "ChangedPropertyPlanOwners.hpp"
+#include "graph/utils/StandardContainerHeapBytes.hpp"
 #include "graph/utils/OwnedVector.hpp"
 #include "NativeGraphWritePlannerContext.hpp"
 
@@ -1461,7 +1463,29 @@ namespace graph::storage {
 			fail(FormatError::FERR_INVALID_STATE,
 				 "native graph transaction has overlapping existing and initial scalar Index mutations");
 		}
-		NativeGraphDerivedStateMutation derivedState;
+        // Count the full input
+        // list (including duplicates) before reserve; retain charge until
+        // derivedState and the publication consumers have been destroyed.
+        size_t ownerUpper = 0U;
+        const auto countOwner = [&](EntityPropertyKey) {
+            if (ownerUpper == std::numeric_limits<size_t>::max())
+                throw std::overflow_error("changed Property owner count overflowed");
+            ++ownerUpper;
+        };
+        for (const auto &plan : propertyPlans)
+            detail::visitChangedPropertyPlanOwners(plan, countOwner);
+        for (const auto &mutation : mutations) {
+            for (const auto id : mutation.erased_node_ids) countOwner({EntityPropertyOwnerKind::EPOK_NODE,id});
+            for (const auto id : mutation.erased_edge_ids) countOwner({EntityPropertyOwnerKind::EPOK_EDGE,id});
+        }
+        if (ownerUpper > std::numeric_limits<size_t>::max()/sizeof(EntityPropertyKey))
+            throw std::overflow_error("changed Property owner bytes overflowed");
+        utils::OwnedHeapReservation intentOwnerCredit(utils::OwnedAllocationScope::owner(),
+            utils::detail::standardContainerProxyBytes());
+        NativeGraphDerivedStateMutation derivedState;
+        detail::reserveChangedOwners(derivedState.changed_property_owners,ownerUpper,intentOwnerCredit);
+        debug::PerfTrace::addValue("native_graph.write.changed_owner_intent_bytes",static_cast<int64_t>(intentOwnerCredit.bytes()));
+        debug::PerfTrace::addValue("native_graph.write.changed_owner_intent_governed",intentOwnerCredit.governed()?1:0);
 		// Entity materializations and non-noop ROW Property plans carry logical
 		// changes. Other graph paths still require their own explicit intent.
 		derivedState.graph_revision_change = !mutations.empty() || !appends.empty() || !newPools.empty() ||
@@ -1482,8 +1506,9 @@ namespace graph::storage {
 			});
 		derivedState.schema_revision_change = schema_revision_change_;
 		for (const auto &plan : propertyPlans) {
-			if (plan.kind != EntityPropertyRootMutationPlanKind::EPRMPK_NO_CHANGE)
-				derivedState.changed_property_owners.push_back(plan.key);
+			detail::visitChangedPropertyPlanOwners(plan, [&](EntityPropertyKey key) {
+				derivedState.changed_property_owners.push_back(key);
+			});
 		}
 		// Include deleted owners before sealing any hybrid proof: the proof binds
 		// this exact derived-state object to its metadata publication.
