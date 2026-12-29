@@ -1,6 +1,19 @@
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 #include <exception>
+#include <cstdlib>
+#include <array>
+#include <cstdint>
 #include "graph/utils/AdmissionPmrContainers.hpp"
+// The experimental path is absent from ordinary release builds. This knob
+// exists only for independently compiled benchmark/test artifacts.
+#ifndef ZYX_EXPERIMENTAL_LAZY_DIGEST_JOIN
+#define ZYX_EXPERIMENTAL_LAZY_DIGEST_JOIN 0
+#endif
+#if ZYX_EXPERIMENTAL_LAZY_DIGEST_JOIN || defined(ZYX_ENABLE_STORAGE_TEST_HOOKS)
+#define ZYX_BUILD_LAZY_DIGEST_JOIN_PATH 1
+#else
+#define ZYX_BUILD_LAZY_DIGEST_JOIN_PATH 0
+#endif
 #ifndef ZYX_EXPERIMENTAL_STREAMING_COUNT
 #define ZYX_EXPERIMENTAL_STREAMING_COUNT 0
 #endif
