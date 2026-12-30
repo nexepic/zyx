@@ -19,9 +19,10 @@ option(ZYX_WASM "Configure for Emscripten/WASM build" OFF)
 # Authority is selected by each authenticated superblock, not by build flags.
 option(ZYX_EXPERIMENTAL_STREAMING_COUNT "Enable experimental streaming count fusion" OFF)
 option(ZYX_EXPERIMENTAL_BORROWED_GROUP_KEY "Enable experimental borrowed group-key lookup" OFF)
+option(ZYX_EXPERIMENTAL_OWNED_PAIR_COUNT "Enable experimental original-order owning pair COUNT" OFF)
 option(ZYX_EXPERIMENTAL_BUDGETED_PRESENCE "Expose experimental budgeted non-null probes" OFF)
 set_source_files_properties("${PROJECT_SOURCE_DIR}/src/query/execution/LogicalPlanReadRuntime.cpp" PROPERTIES
-    COMPILE_DEFINITIONS "ZYX_EXPERIMENTAL_STREAMING_COUNT=$<BOOL:${ZYX_EXPERIMENTAL_STREAMING_COUNT}>;ZYX_EXPERIMENTAL_BORROWED_GROUP_KEY=$<BOOL:${ZYX_EXPERIMENTAL_BORROWED_GROUP_KEY}>")
+    COMPILE_DEFINITIONS "ZYX_EXPERIMENTAL_STREAMING_COUNT=$<BOOL:${ZYX_EXPERIMENTAL_STREAMING_COUNT}>;ZYX_EXPERIMENTAL_BORROWED_GROUP_KEY=$<BOOL:${ZYX_EXPERIMENTAL_BORROWED_GROUP_KEY}>;ZYX_EXPERIMENTAL_OWNED_PAIR_COUNT=$<BOOL:${ZYX_EXPERIMENTAL_OWNED_PAIR_COUNT}>")
 set_source_files_properties("${PROJECT_SOURCE_DIR}/src/storage/relocatable/backend/RelocatableLogicalGraphRead.cpp"
     "${PROJECT_SOURCE_DIR}/src/storage/relocatable/property/PropertyCollectionRootStore.cpp" PROPERTIES
     COMPILE_DEFINITIONS "ZYX_EXPERIMENTAL_BUDGETED_PRESENCE=$<BOOL:${ZYX_EXPERIMENTAL_BUDGETED_PRESENCE}>")
