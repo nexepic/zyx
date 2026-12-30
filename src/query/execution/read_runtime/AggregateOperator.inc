@@ -992,7 +992,145 @@
 					const std::vector<std::string> completeEntityVariables =
 							selectBatchableCompleteEntityVariables(aggregateCandidates);
 					std::optional<bool> batchedProperties;
-					if (!aggregateColumnReceiver && countOnlyAggregate && directFilter && directFilter->getPredicate() &&
+#if ZYX_BUILD_OWNED_PAIR_PATH
+                    // Isolated experiment: keep the ordinary named owning-cell
+                    // producer and its original window order. No public surface.
+                    if (!aggregateColumnReceiver && countOnlyAggregate && aggregations.size()==1U &&
+                        !aggregations[0].argument && !aggregations[0].extraArg &&
+                        std::getenv("ZYX_EXPERIMENTAL_OWNED_PAIR_COUNT_ENABLED") &&
+                        std::string_view(std::getenv("ZYX_EXPERIMENTAL_OWNED_PAIR_COUNT_ENABLED"))=="1" &&
+                        directFilter && directInput->getType()==logical::LogicalOpType::LOP_NODE_SCAN &&
+                        state.shared.bound_program && state.shared.context && state.shared.context->resource_account &&
+                        state.shared.allow_deferred_entity_refs && state.shared.allow_cross_row_entity_batches &&
+                        !state.task.injected_row && !state.task.borrowed_pattern_node &&
+                        !state.task.suppress_certified_filter && !state.shared.mutation_selection &&
+                        state.shared.snapshot.hasImmutableReadIdentity() && state.shared.snapshot.supportsNativeNodeRefScans() &&
+                        state.shared.snapshot.supportsPropertyReadAdmission() && state.shared.snapshot.supportsResumableNodePropertyCells() &&
+                        state.shared.bounds.maximum_rows>=DEFAULT_PROPERTY_BATCH_ROWS &&
+                        state.shared.materialized_budget.availableWithParent()>=4U*1024U*1024U) {
+                        const auto &scan=static_cast<const logical::LogicalNodeScan &>(*directInput);
+                        const auto *binary=dynamic_cast<const expressions::BinaryOpExpression *>(directFilter->getPredicate().get());
+                        const auto *left=binary?dynamic_cast<const expressions::VariableReferenceExpression *>(binary->getLeft()):nullptr;
+                        const auto *right=binary?dynamic_cast<const expressions::VariableReferenceExpression *>(binary->getRight()):nullptr;
+                        using Op=expressions::BinaryOperatorType;
+                        const bool cmp=binary && (binary->getOperator()==Op::BOP_EQUAL||binary->getOperator()==Op::BOP_NOT_EQUAL||
+                            binary->getOperator()==Op::BOP_LESS||binary->getOperator()==Op::BOP_LESS_EQUAL||
+                            binary->getOperator()==Op::BOP_GREATER||binary->getOperator()==Op::BOP_GREATER_EQUAL);
+                        const auto &program=*state.shared.bound_program;
+                        const auto ar=program.view(program.root());
+                        const auto filterId=program.id(*directFilter);
+                        const auto fv=program.view(filterId), sv=program.view(program.id(scan));
+                        const auto ls=left?program.input(filterId,left->getVariableName()):std::nullopt;
+                        const auto rs=right?program.input(filterId,right->getVariableName()):std::nullopt;
+                        if (cmp && left && right && left->hasProperty() && right->hasProperty() &&
+                            left->getPropertyName()!=right->getPropertyName() && !left->getPropertyName().empty() &&
+                            !right->getPropertyName().empty() && left->getVariableName()==scan.getVariable() &&
+                            right->getVariableName()==scan.getVariable() && ls && rs && *ls==*rs &&
+                            ar.source==&aggregate && ar.children.size()==1U && ar.children.front()==filterId &&
+                            fv.children.size()==1U && program.view(fv.children.front()).source==&scan &&
+                            fv.inputs.size()==1U && sv.outputs.size()==1U &&
+                            scan.getChildren().empty() && !scan.getVariable().empty() &&
+                            scan.getPropertyPredicates().empty() && scan.getParameterPropertyPredicates().empty() &&
+                            scan.getRangePredicates().empty() && !scan.getCompositeEquality()) {
+                            auto &budget=state.shared.materialized_budget;
+                            const auto fence=state.shared.snapshot.mutationFence();
+                            const auto verify=[&]{
+                                if (fence && state.shared.snapshot.mutationFence()!=fence)
+                                    throw std::runtime_error("transaction changed during resumable Property prefetch");
+                            };
+                            const std::array<std::string_view,2> keys{left->getPropertyName(),right->getPropertyName()};
+                            detail::BudgetMemoryResource memory(budget);
+                            utils::AdmissionPmrVector<uint64_t> ids(&memory);
+                            // The original generic prefetch's 512-row window is
+                            // retained. Its read sequence is not replaced by runs.
+                            ids.reserve(DEFAULT_PROPERTY_BATCH_ROWS);
+                            const auto flush=[&](){
+                                if (ids.empty())return;
+                                checkGuardNow(state);
+                                // Original native NodeScan supplies monotonically
+                                // increasing IDs. Explicit mapping preserves the
+                                // original consumer order even for another order.
+                                utils::AdmissionPmrVector<size_t> order(&memory);
+                                order.resize(ids.size());
+                                std::iota(order.begin(),order.end(),size_t{0});
+                                std::ranges::sort(order,[&](size_t a,size_t b){return ids[a]<ids[b];});
+                                utils::AdmissionPmrVector<uint64_t> sorted(&memory);
+                                sorted.reserve(ids.size());
+                                for(const auto i:order){
+                                    if(!sorted.empty()&&sorted.back()==ids[i])
+                                        throw std::runtime_error("logical graph native Node reference scan returned duplicate Node IDs");
+                                    sorted.push_back(ids[i]);
+                                }
+                                // Payload reservation outlives the owning values.
+                                MaterializedByteReservation payload(&budget), source(&budget);
+                                utils::AdmissionPmrVector<std::optional<PropertyValue>> cells(&memory);
+                                cells.resize(checkedSizeMul(ids.size(),2U,"Pair cell count overflowed"));
+                                const auto receive=[&](size_t row,size_t col,std::optional<PropertyValue> value){
+                                    verify();
+                                    if(row>=sorted.size()||col>=2U)
+                                        throw std::runtime_error("logical graph backend changed Property cell cardinality");
+                                    const size_t slot=order[row]*2U+col;
+                                    if(cells[slot].has_value())
+                                        throw std::runtime_error("logical graph backend repeated a Property cell");
+                                    PropertyValue decoded=value?std::move(*value):PropertyValue();
+                                    const size_t heap=detail::propertyBufferEstimates(decoded,[&]{checkGuardNow(state);}).heapBytes;
+                                    const size_t transfer=(std::min)(heap,source.bytes());
+                                    payload.absorb(source.splitOff(transfer));
+                                    // The retained heap is actual owning storage;
+                                    // do not add another charge for moved TEXT.
+                                    payload.set(checkedSizeAdd(payload.bytes(),heap-transfer,"Pair payload overflowed"));
+                                    cells[slot].emplace(std::move(decoded));
+                                };
+                                const auto admit=[&](size_t bytes){
+                                    source.set(checkedSizeAdd(source.bytes(),bytes,"logical-plan Property source size overflowed"));
+                                };
+                                state.shared.snapshot.readNodePropertyCellsSortedWithAdmission(sorted,keys,receive,admit);
+                                verify();
+                                for(size_t r=0;r<sorted.size();++r)
+                                    for(size_t c=0;c<2U;++c)
+                                        if(!cells[order[r]*2U+c])receive(r,c,std::nullopt);
+                                debug::PerfTrace::addValue("logical_plan.aggregate.owned_pair.batches",1);
+                                debug::PerfTrace::addValue("logical_plan.aggregate.owned_pair.cells",
+                                    static_cast<int64_t>(cells.size()));
+                                // The source staging has died. All real dynamic
+                                // payload charges remain until cells are destroyed.
+                                source.reset();
+                                utils::AdmissionPmrVector<uint8_t> selected(&memory);
+                                selected.resize(ids.size());
+                                for(size_t i=0;i<ids.size();++i){
+                                    checkGuard(state);
+                                    selected[i]=booleanOrNull(comparison(binary->getOperator(),*cells[2*i],*cells[2*i+1]))==true;
+                                }
+                                for(size_t i=0;i<ids.size();++i)if(selected[i]){
+                                    checkGuard(state);
+                                    if(inputRows==state.shared.bounds.maximum_rows)
+                                        throw std::runtime_error("logical-plan Aggregate exceeded its input row bound");
+                                    ++inputRows;
+                                    groups.front().accumulators.front()->updateRow();
+                                }
+                                ids.clear();
+                            };
+                            debug::PerfTrace::addValue("logical_plan.aggregate.owned_pair.route",1);
+                            state.shared.snapshot.visitNodeRefsForLabelPredicate(state.shared.bounds.maximum_node_records,scan.getLabels(),
+                                [&](const storage::EntityRef &reference,const bool labelsMatch){
+                                    checkGuard(state);
+                                    validateNodeRef(reference,"logical graph backend returned an invalid or Edge reference from a Node scan");
+                                    incrementBounded(state.task.stats.nodes_scanned,"logical-plan read runtime Node counter overflowed");
+                                    if(!labelsMatch)return true;
+                                    ids.push_back(reference.entity_id);
+                                    if(ids.size()==DEFAULT_PROPERTY_BATCH_ROWS)flush();
+                                    return true;
+                                });
+                            flush();
+                            batchedProperties=true;
+                        }
+                    }
+#endif
+					if (
+#if ZYX_BUILD_OWNED_PAIR_PATH
+                        !batchedProperties.has_value() &&
+#endif
+                        !aggregateColumnReceiver && countOnlyAggregate && directFilter && directFilter->getPredicate() &&
 						canDeferCertifiedFields(state) &&
 						directInput->getType() == logical::LogicalOpType::LOP_NODE_SCAN) {
 						const auto &scan = static_cast<const logical::LogicalNodeScan &>(*directInput);

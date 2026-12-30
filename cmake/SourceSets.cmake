@@ -572,6 +572,7 @@ set(ZYX_NATIVE_TEST_SOURCES
 	"${PROJECT_SOURCE_DIR}/tests/src/query/execution/test_LogicalPlanDirectEdgeRuntime.cpp"
 	"${PROJECT_SOURCE_DIR}/tests/src/query/execution/test_LogicalPlanDirectEdgeRuntime_Batching.cpp"
 	"${PROJECT_SOURCE_DIR}/tests/src/query/execution/test_LogicalPlanFilterSelectedColumns.cpp"
+	"${PROJECT_SOURCE_DIR}/tests/src/query/execution/test_ExperimentalOwnedPairCount.cpp"
 	"${PROJECT_SOURCE_DIR}/tests/src/query/execution/test_LogicalPlanDirectEdgeRuntime_PatternBatching.cpp"
 	"${PROJECT_SOURCE_DIR}/tests/src/query/execution/test_LogicalPlanDirectEdgeRuntime_Aggregate.cpp"
 	"${PROJECT_SOURCE_DIR}/tests/src/query/execution/test_LogicalPlanTraversalTopologyPrefilter.cpp"

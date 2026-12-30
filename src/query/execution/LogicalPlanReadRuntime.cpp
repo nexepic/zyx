@@ -1,5 +1,7 @@
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 #include <exception>
+#include <array>
+#include <cstdlib>
 #include "graph/utils/AdmissionPmrContainers.hpp"
 #ifndef ZYX_EXPERIMENTAL_STREAMING_COUNT
 #define ZYX_EXPERIMENTAL_STREAMING_COUNT 0
@@ -16,6 +18,14 @@
 #define ZYX_BUILD_BORROWED_GROUP_KEY_PATH 1
 #else
 #define ZYX_BUILD_BORROWED_GROUP_KEY_PATH 0
+#endif
+#ifndef ZYX_EXPERIMENTAL_OWNED_PAIR_COUNT
+#define ZYX_EXPERIMENTAL_OWNED_PAIR_COUNT 0
+#endif
+#if ZYX_EXPERIMENTAL_OWNED_PAIR_COUNT || defined(ZYX_ENABLE_STORAGE_TEST_HOOKS)
+#define ZYX_BUILD_OWNED_PAIR_PATH 1
+#else
+#define ZYX_BUILD_OWNED_PAIR_PATH 0
 #endif
 #include "query/execution/OrderByComparison.hpp"
 #include "query/execution/DeferredReferenceRowVisitor.hpp"
