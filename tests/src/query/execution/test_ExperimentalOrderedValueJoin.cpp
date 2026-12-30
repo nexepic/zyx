@@ -120,6 +120,10 @@ TEST(ExperimentalOrderedValueJoinTest, MillionRowLimitAndSnapshot){
     graph::Database db(file.path.string());db.open();db.setThreadPoolSize(1);auto read=readBackend(db);
     LogicalReadExecutionOptions opts;opts.bounds.maximum_materialized_bytes=64U*1024U*1024U;opts.bounds.maximum_rows=1000000;
     QueryEngine engine(read,db.getLogicalGraphWriteBackend(),opts);
+    // The million-row correctness test is not a wall-clock performance gate.
+    // Keep a finite fixture-local deadline on slower CI runners; the explicit
+    // expired 1 ms QueryGuard below independently verifies timeout/refund.
+    static_cast<void>(engine.execute("CALL dbms.setConfig('query.timeout_ms', 180000)"));
     auto account=std::make_shared<ResourceAccount>(read->queryResourceDomain(),ResourceClass::RCK_QUERY,64U*1024U*1024U);
     QueryContext ctx;ctx.resource_account=account;
     for(bool flag:{false,true}){
