@@ -1034,6 +1034,30 @@
 									return expression && expression->getExpressionType() == expressions::ExpressionType::PROPERTY_ACCESS;
 								}) && std::ranges::none_of(aggregations, [](const auto &item) { return item.distinct; }));
 					}
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+                    const bool d1Enabled=std::getenv("ZYX_RECOVERY_D1") &&
+                        std::string_view(std::getenv("ZYX_RECOVERY_D1"))=="1" &&
+                        countOnlyAggregate && aggregations.size()==1U && !aggregations[0].argument &&
+                        !aggregations[0].extraArg && directFilter &&
+                        directInput->getType()==logical::LogicalOpType::LOP_JOIN &&
+                        state.shared.bound_program && state.shared.bound_program->view(state.shared.bound_program->root()).source==&aggregate;
+                    size_t d1Handoffs=0;
+                    const auto consumeCountHandoff=[&]{
+                        checkGuard(state);
+                        if(inputRows==state.shared.bounds.maximum_rows)
+                            throw std::runtime_error("logical-plan Aggregate exceeded its input row bound");
+                        ++inputRows;
+                        groups.front().accumulators.front()->updateRow();
+                        ++d1Handoffs;
+                    };
+                    CompactCountHandoff countHandoff{&aggregateChild,std::ref(consumeCountHandoff)};
+                    struct RestoreCompactCount {
+                        ExecutionState &state;
+                        const CompactCountHandoff *prior;
+                        ~RestoreCompactCount(){state.task.compact_count_handoff=prior;}
+                    } restoreCompactCount{state,state.task.compact_count_handoff};
+                    if(d1Enabled)state.task.compact_count_handoff=&countHandoff;
+#endif
 					const bool completed = batchedProperties.has_value()
 												   ? *batchedProperties
 												   : visitOperator(aggregateChild, state, consumeUnchargedAggregateRow,
@@ -1041,6 +1065,10 @@
 																		   ? &chargedAggregateRow
 																		   : nullptr,
 																   aggregateColumnReceiver ? &*aggregateColumnReceiver : nullptr);
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+                    if(d1Enabled&&std::getenv("ZYX_RECOVERY_T3D1_TRACE"))
+                        std::fprintf(stderr,"D1_HANDOFFS %zu\n",d1Handoffs);
+#endif
 					if (!completed) {
 						throw std::runtime_error(
 								"logical-plan Aggregate could not prove that its complete input was read");

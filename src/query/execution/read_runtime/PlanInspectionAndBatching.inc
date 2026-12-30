@@ -1302,6 +1302,14 @@
 						nodeIds.erase(std::unique(nodeIds.begin(), nodeIds.end()), nodeIds.end());
 						std::ranges::sort(edgeIds);
 						edgeIds.erase(std::unique(edgeIds.begin(), edgeIds.end()), edgeIds.end());
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+                        if(std::getenv("ZYX_A976_ORDER")&&child.getType()==logical::LogicalOpType::LOP_JOIN&&groups.size()==2U&&selectionPredicate){
+                            std::fprintf(stderr,"A976 ORDER %s %zu %zu",group.variable.c_str(),rows.size(),nodeIds.size());
+                            for(auto id:nodeIds)std::fprintf(stderr," %llu",static_cast<unsigned long long>(id));
+                            std::fprintf(stderr,"\n");
+                        }
+#endif
+
 						std::vector<std::string_view> keys;
 						keys.reserve(group.keys.size());
 						for (const std::string &key: group.keys) {
@@ -1897,6 +1905,431 @@
 				}
 				return true;
 			};
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+            // A975 isolated narrow candidate: exact simple, complete direct
+            // non-equality Filter over independent native NodeScans.
+            using Op = expressions::BinaryOperatorType;
+            using L = logical::LogicalOpType;
+            const auto *compactJoin=dynamic_cast<const logical::LogicalJoin*>(&child);
+            const auto *compactBin=expressions.size()==1?dynamic_cast<const expressions::BinaryOpExpression*>(expressions.front()):nullptr;
+            const auto *compactLeftExpr=compactBin?dynamic_cast<const expressions::VariableReferenceExpression*>(compactBin->getLeft()):nullptr;
+            const auto *compactRightExpr=compactBin?dynamic_cast<const expressions::VariableReferenceExpression*>(compactBin->getRight()):nullptr;
+            const auto *compactL=compactJoin?dynamic_cast<const logical::LogicalNodeScan*>(compactJoin->getLeft()):nullptr;
+            const auto *compactR=compactJoin?dynamic_cast<const logical::LogicalNodeScan*>(compactJoin->getRight()):nullptr;
+            const auto plain=[](const logical::LogicalNodeScan *s){return s&&s->getPropertyPredicates().empty()&&s->getParameterPropertyPredicates().empty()&&s->getRangePredicates().empty()&&!s->getCompositeEquality();};
+            bool compactEligible=std::getenv("ZYX_A976_JOIN") && std::string_view(std::getenv("ZYX_A976_JOIN"))=="1" &&
+                coordinatedStorage && selectionPredicate && borrowRepeatedNodeColumns && !discardUnusedBindings &&
+                !state.task.injected_row && !state.task.borrowed_pattern_node && !state.shared.mutation_selection &&
+                state.shared.allow_cross_row_entity_batches && state.shared.bound_program &&
+                state.shared.snapshot.hasImmutableReadIdentity() && state.shared.snapshot.supportsNativeNodeRefScans() &&
+                state.shared.snapshot.supportsPropertyReadAdmission() && state.shared.snapshot.supportsNodePropertyCellBatches() &&
+                state.shared.bounds.maximum_materialized_bytes>=1024U*1024U-64U && groups.size()==2U && groups[0].keys.size()==1U &&
+                groups[1].keys.size()==1U && metadataGroups.empty()&&completeEntityVariables.empty()&&plain(compactL)&&plain(compactR)&&
+                compactBin&&(compactBin->getOperator()==Op::BOP_LESS||compactBin->getOperator()==Op::BOP_GREATER)&&
+                compactLeftExpr&&compactRightExpr&&compactLeftExpr->hasProperty()&&compactRightExpr->hasProperty()&&
+                compactL->getVariable()!=compactR->getVariable()&&compactLeftExpr->getVariableName()!=compactRightExpr->getVariableName();
+            bool compactSkipCache=false;
+            bool compactCountRoot=false;
+            const logical::LogicalOperator *compactFilterOwner=nullptr;
+            if(compactEligible){
+                compactSkipCache=true;
+                const auto usedKey=[&](const expressions::VariableReferenceExpression &v){return v.hasProperty()&&((v.getVariableName()==groups[0].variable&&v.getPropertyName()==groups[0].keys.front())||(v.getVariableName()==groups[1].variable&&v.getPropertyName()==groups[1].keys.front()));};
+                const auto &program=*state.shared.bound_program;
+                auto cursor=program.root();auto view=program.view(cursor);bool rootOk=false;
+                if(view.source->getType()==L::LOP_AGGREGATE){
+                    const auto &agg=static_cast<const logical::LogicalAggregate&>(*view.source);const auto &items=agg.getAggregations();
+                    rootOk=agg.getGroupByExprs().empty()&&items.size()==1&&!items[0].distinct&&!items[0].argument&&!items[0].extraArg&&
+                        aggregateFunctionType(items[0].functionName)==AggregateFunctionType::AGG_COUNT;
+                    compactCountRoot=rootOk;
+                }else if(view.source->getType()==L::LOP_PROJECT){
+                    const auto &proj=static_cast<const logical::LogicalProject&>(*view.source);
+                    rootOk=!proj.isDistinct()&&!proj.getItems().empty();
+                    for(const auto &item:proj.getItems()){
+                        const auto *ref=dynamic_cast<const expressions::VariableReferenceExpression*>(item.expression.get());
+                        if(!ref||!ref->hasProperty()||(ref->getVariableName()!=compactL->getVariable()&&ref->getVariableName()!=compactR->getVariable()))rootOk=false;
+                        if(ref&&usedKey(*ref))compactSkipCache=false;
+                    }
+                }
+                compactEligible=false;
+                if(rootOk&&view.children.size()==1U){
+                    cursor=view.children[0];view=program.view(cursor);
+                    if(view.source->getType()==L::LOP_SORT){
+                        const auto &sort=static_cast<const logical::LogicalSort&>(*view.source);bool sortOk=true;
+                        for(const auto &item:sort.getSortItems()){
+                            const auto *ref=dynamic_cast<const expressions::VariableReferenceExpression*>(item.expression.get());
+                            if(!ref)sortOk=false;else if(usedKey(*ref))compactSkipCache=false;
+                        }
+                        if(sortOk&&view.children.size()==1U){cursor=view.children[0];view=program.view(cursor);}
+                    }
+                    if(view.source->getType()==L::LOP_FILTER&&view.children.size()==1U&&program.view(view.children[0]).source==&child&&view.inputs.size()==2U){
+                        const auto &f=static_cast<const logical::LogicalFilter&>(*view.source);
+                        const auto j=program.view(program.id(child)),l=program.view(program.id(*compactL)),rr=program.view(program.id(*compactR));
+                        const auto ls=program.input(cursor,compactLeftExpr->getVariableName()),rs=program.input(cursor,compactRightExpr->getVariableName());
+                        compactFilterOwner=view.source;
+                        compactEligible=f.getPredicate().get()==compactBin&&j.children.size()==2U&&j.inputs.size()==2U&&j.outputs.size()==2U&&
+                            l.inputs.size()==1U&&l.outputs.size()==1U&&rr.inputs.size()==1U&&rr.outputs.size()==1U&&
+                            program.name(l.inputs[0])==compactL->getVariable()&&program.name(l.outputs[0])==compactL->getVariable()&&
+                            program.name(rr.inputs[0])==compactR->getVariable()&&program.name(rr.outputs[0])==compactR->getVariable()&&ls&&rs&&*ls!=*rs;
+                    }
+                }
+            }
+            struct CompactPair {uint32_t left,right;};
+            detail::BudgetMemoryResource compactMemory(state.shared.materialized_budget);
+            utils::AdmissionPmrVector<CompactPair> compactPairs(&compactMemory);
+            utils::AdmissionPmrVector<storage::EntityRef> compactLefts(&compactMemory),compactRights(&compactMemory);
+            size_t compactRightCount=0,compactStartRight=0,compactCurrentLeft=0,compactNextRight=0;
+            bool compactUsed=false;
+            const std::string *physicalLeft=nullptr,*physicalRight=nullptr;
+            struct RightEntry {uint64_t id;int64_t value;};
+            utils::AdmissionPmrVector<RightEntry> rightSet(&compactMemory);
+            bool workingSetActive=false;
+            size_t r2NativeGroups=0,r2HitGroups=0,r2HitValues=0,r2FillValues=0;
+            const bool t3Enabled=compactCountRoot && std::getenv("ZYX_RECOVERY_T3") &&
+                std::string_view(std::getenv("ZYX_RECOVERY_T3"))=="1";
+            size_t t3Comparisons=0;
+            const bool rangeEnabled=t3Enabled && std::getenv("ZYX_RECOVERY_ORDERED_RANGE") &&
+                std::string_view(std::getenv("ZYX_RECOVERY_ORDERED_RANGE"))=="1";
+            std::span<const uint64_t> rangeDomain;
+            bool rangeMode=false,rangeSkipRest=false;
+            size_t rangeRows=0,rangeSelected=0,rangeSkipped=0,rangeRestored=0;
+            const auto setRightDomain=[&](std::span<const uint64_t> ids){rangeDomain=ids;};
+            const auto takeSkipRest=[&]{return std::exchange(rangeSkipRest,false);};
+
+
+            const auto activateWorkingSet=[&](size_t rightCount,size_t saved){
+                if(!std::getenv("ZYX_RECOVERY_R2") || std::string_view(std::getenv("ZYX_RECOVERY_R2"))!="1" ||
+                    rightCount>2048U || rightCount<32U ||
+                    checkedSizeMul(rightCount,sizeof(RightEntry),"R2 workset overflow")>saved)return;
+                try{rightSet.reserve(rightCount);workingSetActive=true;}
+                catch(const MaterializedByteLimitExceeded&){decltype(rightSet)(&compactMemory).swap(rightSet);}
+                catch(const detail::ResourceAdmissionDenied&){decltype(rightSet)(&compactMemory).swap(rightSet);}
+            };
+            const auto findRight=[&](uint64_t id){return std::ranges::lower_bound(rightSet,id,{},&RightEntry::id);};
+
+            const auto compactPrepare=[&](size_t rightCount,const std::string &left,const std::string &right){
+                // No additional scan or key read for qualification. Keep original
+                // small-input behavior, and sufficient real headroom for carrier.
+                const size_t maximumRight=std::getenv("ZYX_RECOVERY_LARGE_RIGHT") && std::string_view(std::getenv("ZYX_RECOVERY_LARGE_RIGHT"))=="1" ? 2048U : 512U;
+                if(rightCount<32||rightCount>maximumRight||batchCapacity<32||state.shared.materialized_budget.availableWithParent()<768U*1024U)return false;
+                if(left!=compactL->getVariable()||right!=compactR->getVariable())return false;
+                compactRightCount=rightCount;physicalLeft=&compactL->getVariable();physicalRight=&compactR->getVariable();
+                return true;
+            };
+            const auto compactFlush=[&]() -> bool {
+                if(compactPairs.empty())return true;
+                verifyPropertySource();checkGuardNow(state);
+                debug::PerfTrace::addValue("a975.windows",1);
+                debug::PerfTrace::addValue("a975.pairs",static_cast<int64_t>(compactPairs.size()));
+                struct GroupCells {
+                    MaterializedByteReservation source;
+                    utils::AdmissionPmrVector<uint64_t> ids;
+                    utils::AdmissionPmrVector<uint16_t> ord;
+                    std::vector<std::vector<PropertyValue>> matrix;
+                    bool borrowedRight=false;
+                    bool rangeRight=false;
+                    GroupCells(MaterializedByteBudget &budget,detail::BudgetMemoryResource &mem):source(&budget),ids(&mem),ord(&mem){}
+                    const PropertyValue &at(size_t pos) const {return matrix[0][ord[pos]];}
+                };
+                GroupCells first(state.shared.materialized_budget,compactMemory),second(state.shared.materialized_budget,compactMemory);
+                const auto readGroup=[&](const PropertyGroup &group,GroupCells &out){
+                    const bool left=group.variable==*physicalLeft;
+                    const auto &owners=left?compactLefts:compactRights;
+                    out.ids.reserve(owners.size());
+                    for(const auto &r:owners){checkGuard(state);validateEntityRef(r);out.ids.push_back(r.entity_id);}
+                    std::ranges::sort(out.ids);out.ids.erase(std::unique(out.ids.begin(),out.ids.end()),out.ids.end());
+                    if(std::getenv("ZYX_A976_ORDER")){
+                        std::fprintf(stderr,"A976 ORDER %s %zu %zu",group.variable.c_str(),compactPairs.size(),out.ids.size());
+                        for(auto id:out.ids)std::fprintf(stderr," %llu",static_cast<unsigned long long>(id));
+                        std::fprintf(stderr,"\n");
+                    }
+                    out.ord.resize(owners.size());
+                    for(size_t i=0;i<owners.size();++i){
+                        const auto pos=std::ranges::lower_bound(out.ids,owners[i].entity_id);
+                        if(pos==out.ids.end()||*pos!=owners[i].entity_id)throw std::logic_error("compact join owner ordinal");
+                        out.ord[i]=static_cast<uint16_t>(pos-out.ids.begin());
+                    }
+                    // No speculative read: only reuse entire windows whose
+                    // exact right values were previously obtained by this native
+                    // group producer against the same immutable snapshot.
+                    if(!left && workingSetActive){
+                        if(rangeMode){
+                            // All domain values have already been certified.
+                            // The sorted-by-value workset will serve this window;
+                            // an actual mixed left can restore the original IDs.
+                            out.borrowedRight=true;out.rangeRight=true;
+                            ++r2HitGroups;r2HitValues+=out.ids.size();
+                            verifyPropertySource();return;
+                        }
+                        bool all=true;
+                        for(const auto id:out.ids){
+                            checkGuard(state);const auto it=findRight(id);
+                            if(it==rightSet.end()||it->id!=id){all=false;break;}
+                        }
+                        if(all){
+                            for(size_t i=0;i<owners.size();++i){
+                                checkGuard(state);
+                                const auto it=findRight(owners[i].entity_id);
+                                out.ord[i]=static_cast<uint16_t>(it-rightSet.begin());
+                            }
+                            out.borrowedRight=true;
+                            ++r2HitGroups;r2HitValues+=out.ids.size();
+                            verifyPropertySource();return;
+                        }
+                        ++r2NativeGroups;
+                    }
+                    const std::array<std::string_view,1> keys{group.keys.front()};
+                    out.source.set(sizeof(std::vector<PropertyValue>)+out.ids.size()*sizeof(PropertyValue));
+                    out.matrix=state.shared.snapshot.readNodePropertyColumnsSortedWithAdmission(out.ids,keys,[&](size_t bytes){
+                        checkGuardNow(state);out.source.set(checkedSizeAdd(out.source.bytes(),bytes,"compact join source overflow"));
+                    });
+                    if(out.matrix.size()!=1U||out.matrix[0].size()!=out.ids.size())throw std::runtime_error("logical graph backend changed Property batch cardinality");
+                    size_t retained=out.matrix.capacity()*sizeof(std::vector<PropertyValue>)+out.matrix[0].capacity()*sizeof(PropertyValue);
+                    for(const auto &v:out.matrix[0]){checkGuard(state);retained=checkedSizeAdd(retained,property_utils::getPropertyValueSize(v),"compact join payload overflow");}
+                    out.source.set(retained);verifyPropertySource();
+                    if(!left && workingSetActive){
+                        for(size_t i=0;i<out.ids.size();++i){
+                            checkGuard(state);
+                            const auto *v=std::get_if<int64_t>(&out.matrix[0][i].getVariant());
+                            if(!v)continue;
+                            const auto pos=findRight(out.ids[i]);
+                            if(pos==rightSet.end()||pos->id!=out.ids[i]){
+                                if(rightSet.size()<rightSet.capacity()){
+                                    rightSet.insert(pos,RightEntry{out.ids[i],*v});++r2FillValues;
+                                }
+                            }else if(pos->value!=*v)throw std::logic_error("immutable right value changed");
+                        }
+                    }
+                    debug::PerfTrace::addValue("a975.groups",1);debug::PerfTrace::addValue("a975.unique",out.ids.size());
+                };
+                // Same actual request group ordering, no read outside this input window.
+                readGroup(groups[0],first);readGroup(groups[1],second);
+                const bool group0left=groups[0].variable==*physicalLeft;
+                const bool expression0first=compactLeftExpr->getVariableName()==groups[0].variable;
+                const auto restoreRange=[&]{
+                    if(!rangeMode)return;
+                    if(rangeDomain.size()!=rightSet.size())throw std::logic_error("ordered right domain lost");
+                    for(auto &entry:rightSet){
+                        checkGuard(state);
+                        if(entry.id>=rangeDomain.size())throw std::logic_error("ordered right ordinal invalid");
+                        entry.id=rangeDomain[entry.id];
+                    }
+                    std::ranges::sort(rightSet,{},&RightEntry::id);
+                    rangeMode=false;++rangeRestored;
+                };
+                const auto releaseGroups=[&]{
+                    for(auto *g:{&first,&second}){
+                        std::vector<std::vector<PropertyValue>>().swap(g->matrix);
+                        g->source.reset();
+                        decltype(g->ids)(&compactMemory).swap(g->ids);
+                        decltype(g->ord)(&compactMemory).swap(g->ord);
+                    }
+                };
+                const bool firstWindow=compactLefts.size()==1U &&
+                    compactStartRight==0U && compactPairs.size()==batchCapacity &&
+                    rangeDomain.size()==compactRightCount && compactRightCount>batchCapacity &&
+                    compactRightCount%batchCapacity==0U;
+                const bool rangeShape=rangeEnabled && firstWindow && compactCountRoot && compactSkipCache &&
+                    state.task.compact_count_handoff && state.task.compact_count_handoff->owner==compactFilterOwner &&
+                    workingSetActive && rightSet.size()==rangeDomain.size() &&
+                    compactPairs.capacity()>=(rangeDomain.size()+31U)/32U;
+                auto &leftGroup=group0left?first:second;
+                auto &rightGroup=group0left?second:first;
+                // Original first-window source has completed in its original
+                // group order. Do not classify an unobserved left property.
+                const int64_t *leftInteger=rangeShape?std::get_if<int64_t>(&leftGroup.at(0).getVariant()):nullptr;
+                if(rangeShape && leftInteger){
+                    bool usable=rangeMode;
+                    if(!rangeMode){
+                        usable=true;
+                        for(size_t i=0;i<rangeDomain.size();++i){
+                            checkGuard(state);
+                            if(rightSet[i].id!=rangeDomain[i] ||
+                                (i>0U&&rangeDomain[i]<=rangeDomain[i-1U])){usable=false;break;}
+                        }
+                        if(usable){
+                            const auto before=state.shared.materialized_budget.used();
+                            const auto parent=state.shared.context->resource_account->used();
+                            for(size_t i=0;i<rightSet.size();++i)rightSet[i].id=i;
+                            std::ranges::sort(rightSet,{},&RightEntry::value);
+                            if(before!=state.shared.materialized_budget.used()||parent!=state.shared.context->resource_account->used())
+                                throw std::logic_error("ordered right domain unexpectedly allocated storage");
+                            rangeMode=true;
+                        }
+                    }
+                    if(usable){
+                        checkGuardNow(state);
+                        const int64_t value=*leftInteger;
+                        const bool leftFirst=compactLeftExpr->getVariableName()==*physicalLeft;
+                        const bool greater=(compactBin->getOperator()==Op::BOP_LESS&&leftFirst)||
+                            (compactBin->getOperator()==Op::BOP_GREATER&&!leftFirst);
+                        const auto firstMatch=greater?std::ranges::upper_bound(rightSet,value,{},&RightEntry::value):rightSet.begin();
+                        const auto lastMatch=greater?rightSet.end():std::ranges::lower_bound(rightSet,value,{},&RightEntry::value);
+                        const auto before=state.shared.materialized_budget.used();
+                        const auto parent=state.shared.context->resource_account->used();
+                        // Reuse real already-admitted pair carrier capacity as
+                        // an ordinal bitmap. No new persistent workset.
+                        compactPairs.clear();
+                        compactPairs.resize((rangeDomain.size()+31U)/32U,CompactPair{});
+                        for(auto it=firstMatch;it!=lastMatch;++it){
+                            checkGuard(state);
+                            if(it->id>=rangeDomain.size())throw std::logic_error("ordered ordinal out of domain");
+                            compactPairs[it->id/32U].left|=(uint32_t{1}<<(it->id%32U));
+                        }
+                        if(before!=state.shared.materialized_budget.used()||parent!=state.shared.context->resource_account->used())
+                            throw std::logic_error("ordered bitmap unexpectedly allocated storage");
+                        releaseGroups();
+                        for(size_t i=0;i<compactPairs.size();++i){
+                            checkGuard(state);
+                            auto bits=compactPairs[i].left;
+                            while(bits){
+                                checkGuard(state);
+                                const size_t ordinal=i*32U+static_cast<size_t>(std::countr_zero(bits));
+                                if(ordinal>=rangeDomain.size())throw std::logic_error("ordered selection out of domain");
+                                state.task.compact_count_handoff->consume();
+                                ++rangeSelected;
+                                bits&=bits-1U;
+                            }
+                        }
+                        ++rangeRows;rangeSkipped+=compactRightCount-batchCapacity;
+                        compactPairs.clear();compactLefts.clear();compactRights.clear();
+                        compactNextRight=0U;rangeSkipRest=true;return true;
+                    }
+                }
+                if(rangeMode){
+                    // A real mixed left, or any ineligible shape after prior
+                    // range use: restore the exact ID domain without rereading
+                    // either already-authenticated first-window group.
+                    restoreRange();
+                    if(rightGroup.rangeRight){
+                        for(size_t i=0;i<compactRights.size();++i){
+                            checkGuard(state);
+                            const auto it=findRight(compactRights[i].entity_id);
+                            if(it==rightSet.end()||it->id!=compactRights[i].entity_id)
+                                throw std::logic_error("restored ordered right value missing");
+                            rightGroup.ord[i]=static_cast<uint16_t>(it-rightSet.begin());
+                        }
+                        rightGroup.rangeRight=false;
+                    }
+                }
+                SelectionVector selected(compactPairs.size(),&compactMemory);
+                for(size_t pos=0;pos<compactPairs.size();++pos){
+                    checkGuard(state);const auto &pair=compactPairs[pos];
+                    const auto comparePair=[&](const PropertyValue &v0,const PropertyValue &v1){
+                        const auto &x=expression0first?v0:v1;
+                        const auto &y=expression0first?v1:v0;
+                        if(booleanOrNull(comparison(compactBin->getOperator(),x,y))!=true)selected.reject(pos);
+                    };
+                    const auto compareInts=[&](int64_t v0,int64_t v1){
+                        const int64_t x=expression0first?v0:v1;
+                        const int64_t y=expression0first?v1:v0;
+                        const bool match=compactBin->getOperator()==Op::BOP_LESS?x<y:x>y;
+                        if(!match)selected.reject(pos);
+                        ++t3Comparisons;
+                    };
+                    if(first.borrowedRight){
+                        const auto v=rightSet[first.ord[pair.right]].value;
+                        const auto &left=second.at(pair.left);
+                        const auto *integer=std::get_if<int64_t>(&left.getVariant());
+                        if(t3Enabled&&integer)compareInts(v,*integer);
+                        else comparePair(PropertyValue(v),left);
+                    }else if(second.borrowedRight){
+                        const auto v=rightSet[second.ord[pair.right]].value;
+                        const auto &left=first.at(pair.left);
+                        const auto *integer=std::get_if<int64_t>(&left.getVariant());
+                        if(t3Enabled&&integer)compareInts(*integer,v);
+                        else comparePair(left,PropertyValue(v));
+                    }else comparePair(first.at(group0left?pair.left:pair.right),
+                                      second.at(group0left?pair.right:pair.left));
+                }
+                if(compactSkipCache){
+                    releaseGroups();
+                    debug::PerfTrace::addValue("a976.skip_unused_cache_windows",1);
+                }
+                for(size_t pos=0;pos<compactPairs.size();++pos){
+                    checkGuard(state);if(!selected.includes(pos))continue;
+                    const auto &pair=compactPairs[pos];
+                    debug::PerfTrace::addValue("a975.selected",1);
+                    if(compactCountRoot && compactSkipCache && state.task.compact_count_handoff &&
+                        state.task.compact_count_handoff->owner==compactFilterOwner){
+                        // The original per-selected position guard was just
+                        // executed. The original aggregate consumes each row
+                        // through its own guard and exact bound, in physical order.
+                        state.task.compact_count_handoff->consume();
+                        continue;
+                    }
+                    MaterializedByteReservation charge(&state.shared.materialized_budget);
+                    charge.set(sizeof(LogicalPlanReadRow)+2*detail::executionBindingNodeBytes<decltype(LogicalPlanReadRow::values)>());
+                    LogicalPlanReadRow row;
+                    row.values.emplace(*physicalLeft,compactLefts[pair.left]);row.values.emplace(*physicalRight,compactRights[pair.right]);
+                    if(!compactSkipCache){
+                        const auto &v0=first.at(group0left?pair.left:pair.right);
+                        const auto &v1=second.at(group0left?pair.right:pair.left);
+                        const auto attach=[&](const PropertyGroup &group,const PropertyValue &value){
+                            const auto &key=group.keys.front();
+                            const auto checkpoint=[&]{checkGuardNow(state);};
+                            const size_t payload=std::max(retainedExpressionValueBytes(value,state),
+                                storage::CanonicalPropertyValueCodec::guardedCopyHeapUpper(value,checkpoint));
+                            const size_t extra=checkedSizeAdd(cacheMetadataBytes(row.property_cache,group.variable,key),payload,"compact join result overflow");
+                            charge.set(checkedSizeAdd(charge.bytes(),extra,"compact join result overflow"));
+                            PropertyValue copy=state.shared.materialized_budget.transfersReservations()
+                                ? graph::property_copy::copyPropertyValueGuarded(value,checkpoint)
+                                : detail::copyPropertyValueGuarded(value,checkpoint);
+                            row.property_cache[group.variable].emplace(key,std::move(copy));
+                            charge.set(logicalReadRowBytes(row,state.shared.context));
+                        };
+                        attach(groups[0],v0);attach(groups[1],v1);
+                    }
+                    if(chargedReceiver){if(!(*chargedReceiver)(std::move(row),std::move(charge)))return false;}
+                    else{charge.reset();if(!visitor(std::move(row)))return false;}
+                }
+                compactPairs.clear();compactLefts.clear();compactRights.clear();
+                return true;
+            };
+            const auto releaseTransport=[&]{
+                decltype(compactPairs)(&compactMemory).swap(compactPairs);
+                decltype(compactLefts)(&compactMemory).swap(compactLefts);
+                decltype(compactRights)(&compactMemory).swap(compactRights);
+            };
+            const auto reserveTransport=[&]()->bool {
+                try{
+                    compactPairs.reserve(batchCapacity);
+                    compactLefts.reserve(std::min(batchCapacity,(batchCapacity+compactRightCount-2U)/compactRightCount+1U));
+                    compactRights.reserve(std::min(batchCapacity,compactRightCount));
+                }catch(const MaterializedByteLimitExceeded&){releaseTransport();return false;}
+                catch(const detail::ResourceAdmissionDenied&){releaseTransport();return false;}
+                return true;
+            };
+            const auto compactAccept=[&](storage::EntityRef left,storage::EntityRef right,size_t ordinal,bool firstOfLeft)->std::optional<bool>{
+                if(!compactUsed){
+                    // For R1, already-admitted transport is reused without any
+                    // new allocation. Otherwise preserve the original decline.
+                    if(!reserveTransport())return std::nullopt;
+                    compactUsed=true;debug::PerfTrace::addValue("a975.route",1);
+                    compactNextRight=ordinal;
+                }
+                if(ordinal!=compactNextRight)throw std::logic_error("compact join physical ordinal changed");
+                compactNextRight=(ordinal+1U)%compactRightCount;
+                if(compactPairs.empty())compactStartRight=ordinal;
+                if(compactPairs.empty()||firstOfLeft){compactCurrentLeft=compactLefts.size();compactLefts.push_back(left);}
+                else if(compactLefts[compactCurrentLeft]!=left)throw std::logic_error("compact join left identity changed");
+                const auto slot=(ordinal+compactRightCount-compactStartRight)%compactRightCount;
+                if(slot==compactRights.size())compactRights.push_back(right);
+                else if(slot>=compactRights.size()||compactRights[slot]!=right)throw std::logic_error("compact join right identity changed");
+                compactPairs.push_back({static_cast<uint32_t>(compactCurrentLeft),static_cast<uint32_t>(slot)});
+                if(compactPairs.size()==batchCapacity)return compactFlush();
+                return true;
+            };
+            const bool r1Enabled=compactCountRoot && std::getenv("ZYX_RECOVERY_R1") &&
+                std::string_view(std::getenv("ZYX_RECOVERY_R1"))=="1";
+            const bool replaceWithIds=r1Enabled && std::getenv("ZYX_RECOVERY_R2") &&
+                std::string_view(std::getenv("ZYX_RECOVERY_R2"))=="1" && std::getenv("ZYX_RECOVERY_R2_IDS") &&
+                std::string_view(std::getenv("ZYX_RECOVERY_R2_IDS"))=="1";
+            CompactJoinReceiver compactReceiver{&child,std::ref(compactPrepare),r1Enabled,replaceWithIds,
+                std::ref(reserveTransport),std::ref(releaseTransport),std::ref(activateWorkingSet),
+                std::ref(setRightDomain),std::ref(takeSkipRest),std::ref(compactAccept)};
+            struct CompactReceiverScope {ExecutionState &s;const CompactJoinReceiver *prev;~CompactReceiverScope(){s.task.compact_join_receiver=prev;}} compactScope{state,state.task.compact_join_receiver};
+            if(compactEligible)state.task.compact_join_receiver=&compactReceiver;
+#endif
 			const ChargedRowVisitor chargedInput = acceptInput;
 			const bool childCompleted = visitOperator(
 					child, state,
@@ -1904,6 +2337,26 @@
 						return acceptInput(std::move(row), MaterializedByteReservation(&state.shared.materialized_budget));
 					},
 					supportsChargedRowHandoff(child.getType()) ? &chargedInput : nullptr);
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+            if(compactUsed && !stoppedByVisitor && !compactFlush()) return false;
+#if defined(ZYX_ENABLE_STORAGE_TEST_HOOKS)
+            if(rangeEnabled){
+                debug::PerfTrace::addValue("a1041.ordered_rows",static_cast<int64_t>(rangeRows));
+                debug::PerfTrace::addValue("a1041.ordered_selected",static_cast<int64_t>(rangeSelected));
+                debug::PerfTrace::addValue("a1041.ordered_skipped_pairs",static_cast<int64_t>(rangeSkipped));
+                debug::PerfTrace::addValue("a1041.ordered_restores",static_cast<int64_t>(rangeRestored));
+            }
+#endif
+            if(rangeEnabled&&std::getenv("ZYX_RECOVERY_RANGE_TRACE"))
+                std::fprintf(stderr,"ORDERED_RANGE rows=%zu selected=%zu skipped_pairs=%zu restored=%zu\n",
+                    rangeRows,rangeSelected,rangeSkipped,rangeRestored);
+            if(t3Enabled&&std::getenv("ZYX_RECOVERY_T3D1_TRACE"))
+                std::fprintf(stderr,"T3_COMPARISONS %zu\n",t3Comparisons);
+            if(workingSetActive && std::getenv("ZYX_RECOVERY_R2_TRACE"))
+                std::fprintf(stderr,"R2_WORKSET native_groups=%zu hit_groups=%zu hit_values=%zu filled=%zu capacity=%zu bytes=%zu\n",
+                    r2NativeGroups,r2HitGroups,r2HitValues,r2FillValues,rightSet.capacity(),rightSet.capacity()*sizeof(RightEntry));
+
+#endif
 			if (stoppedByVisitor || !flush()) {
 				return false;
 			}
