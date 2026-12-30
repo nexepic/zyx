@@ -69,12 +69,128 @@
 						return true;
 					}
 
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+                    const auto *compact = state.task.compact_join_receiver;
+                    const auto exactRef = [](const LogicalPlanReadRow &r,const std::string &v) -> const storage::EntityRef * {
+                        const auto i=r.values.find(v);
+                        if(r.values.size()!=1U||i==r.values.end()||!r.property_cache.empty()||!r.entity_metadata_cache.empty()||
+                            !r.complete_entity_property_cache.empty()||!r.path_cache.empty())return nullptr;
+                        auto ref=std::get_if<storage::EntityRef>(&i->second);
+                        return ref&&!ref->is_edge?ref:nullptr;
+                    };
+                    bool compactActive=compact&&compact->owner==&op&&sharedColumns.empty()&&leftColumns.size()==1&&rightColumns.size()==1&&
+                        std::ranges::all_of(rightRows.values(),[&](const auto&r){checkGuard(state);return exactRef(r,rightColumns.front())!=nullptr;})&&
+                        compact->prepare(rightRows.size(),leftColumns.front(),rightColumns.front());
+                    bool compactStarted=false;
+                    bool compactReplacedRight=false;
+                    bool compactReplaceAttempted=false;
+                    utils::AdmissionPmrVector<storage::EntityRef> compactRightDomain(&rightIndexMemory);
+                    utils::AdmissionPmrVector<uint64_t> compactRightIds(&rightIndexMemory);
+                    bool compactIdsOnly=false;
+                    struct ResetRangeDomain {
+                        const CompactJoinReceiver *receiver;
+                        ~ResetRangeDomain(){if(receiver)receiver->setRightDomain({});}
+                    } resetRangeDomain{compactActive?compact:nullptr};
+#endif
 					bool stoppedByVisitor = false;
 					const bool leftCompleted = visitOperator(*left, state, [&](LogicalPlanReadRow row) {
 						MaterializedByteReservation leftReservation(&state.shared.materialized_budget);
 						LogicalPlanReadRow normalizedLeft = normalizeOutputRow(std::move(row), leftColumns);
 						const auto key = bindingKey(normalizedLeft, sharedColumns, &rightIndexMemory);
 						leftReservation.set(logicalReadRowBytes(normalizedLeft, state.shared.context));
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+                        // Only after the original complete right materialization AND
+                        // the first actual eligible left row: replace real owning
+                        // rows/index with their exact native reference domain.
+                        if(compactActive && compact->replace_right && !compactReplaceAttempted){
+                            compactReplaceAttempted=true;
+                            const auto *lref=exactRef(normalizedLeft,leftColumns.front());
+                            if(lref){
+                                const auto found=rightRowsByKey.find(key);
+                                const auto rightCount=rightRows.size();
+                                bool exact=found!=rightRowsByKey.end() && found->second.size()==rightCount;
+                                for(size_t i=0;exact && i<rightCount;++i){
+                                    checkGuard(state);exact=found->second[i]==i;
+                                }
+                                if(exact){
+                                    const auto before=state.shared.materialized_budget.used();
+                                    const auto parentBefore=state.shared.context->resource_account->used();
+                                    // An actual native reference must be byte-for-field
+                                    // semantically canonical before retaining its ID only.
+                                    // This is the same validated entity, not an inferred ID.
+                                    bool canonical=compact->replace_with_ids;
+                                    if(canonical)for(const auto &item:rightRows.values()){
+                                        checkGuard(state);
+                                        const auto &ref=*exactRef(item,rightColumns.front());
+                                        if(ref!=storage::EntityRef{ref.entity_id}){canonical=false;break;}
+                                    }
+                                    bool admitted=false;
+                                    try{
+                                        if(canonical)compactRightIds.reserve(rightCount);
+                                        else compactRightDomain.reserve(rightCount);
+                                        for(const auto &item:rightRows.values()){
+                                            checkGuard(state);
+                                            const auto &ref=*exactRef(item,rightColumns.front());
+                                            if(canonical)compactRightIds.push_back(ref.entity_id);
+                                            else compactRightDomain.push_back(ref);
+                                        }
+                                        admitted=compact->reserveTransport();
+                                    }catch(const MaterializedByteLimitExceeded&){}
+                                    catch(const detail::ResourceAdmissionDenied&){}
+                                    if(admitted){
+                                        const auto overlap=state.shared.materialized_budget.used();
+                                        const auto parentOverlap=state.shared.context->resource_account->used();
+                                        // Destroy real objects before refund, as BoundedBatch::clear
+                                        // releases both carrier capacity and accounting.
+                                        rightRows.clear();
+                                        decltype(rightRowsByKey){&rightIndexMemory}.swap(rightRowsByKey);
+                                        compactReplacedRight=true;
+                                        compactIdsOnly=canonical;
+                                        if(canonical)compact->setRightDomain(compactRightIds);
+                                        if(canonical && std::getenv("ZYX_RECOVERY_R2_TRACE"))
+                                            std::fprintf(stderr,"R2_ID_DOMAIN rows=%zu bytes=%zu\n",compactRightIds.size(),
+                                                compactRightIds.capacity()*sizeof(uint64_t));
+                                        const auto after=state.shared.materialized_budget.used();
+                                        const auto parentAfter=state.shared.context->resource_account->used();
+                                        const auto saved=std::min(before-std::min(before,after),
+                                            parentBefore-std::min(parentBefore,parentAfter));
+                                        if(!compact->replace_with_ids||compactIdsOnly)
+                                            compact->activateWorkingSet(rightCount,saved);
+                                        if(std::getenv("ZYX_RECOVERY_R1_TRACE"))
+                                            std::fprintf(stderr,"R1_REPLACED rows=%zu query=%zu,%zu,%zu parent=%zu,%zu,%zu\n",
+                                                rightCount,before,overlap,after,
+                                                parentBefore,parentOverlap,parentAfter);
+                                    }else{
+                                        decltype(compactRightDomain)(&rightIndexMemory).swap(compactRightDomain);
+                                        decltype(compactRightIds)(&rightIndexMemory).swap(compactRightIds);
+                                        compact->releaseTransport();
+                                    }
+                                }
+                            }
+                        }
+                        if(compactReplacedRight){
+                            const auto *lref=exactRef(normalizedLeft,leftColumns.front());
+                            if(!lref)throw std::logic_error("compact join lost its qualified native row");
+                            const auto ln=*lref;
+                            const size_t count=compactIdsOnly?compactRightIds.size():compactRightDomain.size();
+                            for(size_t i=0;i<count;++i){
+                                checkGuard(state);
+                                const auto rn=compactIdsOnly?storage::EntityRef{compactRightIds[i]}:compactRightDomain[i];
+                                if(i+1==count){normalizedLeft={};leftReservation.reset();}
+                                const auto handled=compact->accept(ln,rn,i,i==0);
+                                if(!handled)throw std::logic_error("compact join declined preadmitted transport");
+                                compactStarted=true;
+                                if(!*handled){stoppedByVisitor=true;return false;}
+                                if(compact->takeSkipRest()){
+                                    // All selected positions from this left row
+                                    // were delivered in original order. The remaining
+                                    // physical pairs require no independent value read.
+                                    normalizedLeft={};leftReservation.reset();break;
+                                }
+                            }
+                            return true;
+                        }
+#endif
 						const auto candidates = rightRowsByKey.find(key);
 						if (candidates == rightRowsByKey.end()) {
 							return true;
@@ -83,6 +199,30 @@
 							checkGuard(state);
 							const LogicalPlanReadRow &rightRow = rightRows.values()[rightIndex];
 							const bool lastCandidate = rightIndex == candidates->second.back();
+#if ZYX_BUILD_COMPACT_JOIN_PATH
+                            if(compactActive){
+                                const auto *lref=exactRef(normalizedLeft,leftColumns.front());
+                                const auto *rref=exactRef(rightRow,rightColumns.front());
+                                if(!lref||!rref){
+                                    if(compactStarted)throw std::logic_error("compact join lost its qualified native row");
+                                    compactActive=false;
+                                }else{
+                                    // Last candidate consumes the original left owner. Copy the
+                                    // value before releasing real ownership, not a dangling reference.
+                                    const auto ln=*lref,rn=*rref;
+                                    if(lastCandidate){normalizedLeft={};leftReservation.reset();}
+                                    const auto handled=compact->accept(ln,rn,rightIndex,rightIndex==candidates->second.front());
+                                    if(handled){
+                                        compactStarted=true;
+                                        if(!*handled){stoppedByVisitor=true;return false;}
+                                        continue;
+                                    }
+                                    // Decline is only legal on the first candidate before key reads.
+                                    if(compactStarted||lastCandidate)throw std::logic_error("compact join declined after use");
+                                    compactActive=false;
+                                }
+                            }
+#endif
 							MaterializedByteReservation outputReservation(&state.shared.materialized_budget);
 							if (lastCandidate) {
 								outputReservation.absorb(std::move(leftReservation));
