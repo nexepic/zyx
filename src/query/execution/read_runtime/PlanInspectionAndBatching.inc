@@ -779,6 +779,15 @@
                 coordinatedStorage ? &state.shared.materialized_budget : nullptr, true, sizeof(LogicalPlanReadRow));
             auto &bufferedRowsBytes = coordinatedStorage ? rows.enrichmentReservation() : legacyBufferedRowsBytes;
             rows.reserve(batchCapacity);
+            const char *pageReuseMode = std::getenv("ZYX_DIAG_PROPERTY_VIEW_REUSE");
+            const size_t propertyReuseCapacity = pageReuseMode && std::string_view(pageReuseMode)=="512" ? 512U :
+                    pageReuseMode && std::string_view(pageReuseMode)=="1024" ? 1024U : 0U;
+            storage::QueryPropertyPageReuse propertyViewReuse(
+                coordinatedStorage && state.shared.allow_deferred_entity_refs && state.shared.allow_cross_row_entity_batches &&
+                !state.shared.mutation_selection && state.shared.snapshot.hasImmutableReadIdentity() && groups.size()==1U &&
+                groups.front().keys.size()==1U && metadataGroups.empty() && completeEntityVariables.empty() ?
+                    propertyReuseCapacity : 0U);
+
 			bool stoppedByVisitor = false;
 			size_t largestInputRowBytes = 0U;
 			std::function<bool()> flush;

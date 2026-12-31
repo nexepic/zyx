@@ -1,3 +1,4 @@
+#include "graph/storage/relocatable/property/QueryPropertyPageReuse.hpp"
 /**
  * @file PropertyCollectionRootStore.cpp
  * @brief Slotted-page placement and directory publication for Property roots.

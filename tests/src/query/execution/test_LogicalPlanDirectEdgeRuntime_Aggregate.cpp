@@ -1,5 +1,12 @@
 #include "query/execution/LogicalPlanDirectEdgeRuntimeTestFixture.hpp"
 #include "graph/query/execution/ResourceCoordinator.hpp"
+#include "graph/debug/PerfTrace.hpp"
+#include "zyx/zyx.hpp"
+#include <filesystem>
+#include <chrono>
+#include <random>
+#include <cstdlib>
+#include <tuple>
 
 namespace graph::query::execution {
 	using namespace direct_edge_test;
@@ -877,12 +884,35 @@ namespace graph::query::execution {
 		perSourceBounds.maximum_adjacency_page_records = 1U;
 		auto perSourceTraversal = makeTraversal();
 		std::vector<uint64_t> edges;
-		static_cast<void>(runtime.execute(perSourceTraversal, perSourceBounds,
-													 [&edges](const LogicalPlanReadRow &row) {
-														edges.push_back(std::get<LogicalGraphEdge>(row.values.at("r")).edge_id);
-														return true;
-													 }));
-		EXPECT_EQ(edges, (std::vector<uint64_t>{10U, 12U}));
+        // Exceeding a hard per-source bound must not silently truncate.
+        EXPECT_THROW(static_cast<void>(runtime.execute(perSourceTraversal, perSourceBounds,
+                [&edges](const LogicalPlanReadRow &row) {
+                    edges.push_back(std::get<LogicalGraphEdge>(row.values.at("r")).edge_id);
+                    return true;
+                })), std::runtime_error);
+        EXPECT_EQ(edges, (std::vector<uint64_t>{10U}));
+
+        // Exact admission still delivers every relationship in the prior order.
+        auto exactBounds = perSourceBounds;
+        exactBounds.maximum_edges_per_node = 2U;
+        auto exactTraversal = makeTraversal();
+        edges.clear();
+        EXPECT_NO_THROW(static_cast<void>(runtime.execute(exactTraversal, exactBounds,
+                [&edges](const LogicalPlanReadRow &row) {
+                    edges.push_back(std::get<LogicalGraphEdge>(row.values.at("r")).edge_id);
+                    return true;
+                })));
+        EXPECT_EQ(edges, (std::vector<uint64_t>{10U, 11U, 12U}));
+
+        // A downstream stop before the first otherwise-excess edge is valid.
+        auto limitedTraversal = makeTraversal();
+        edges.clear();
+        EXPECT_NO_THROW(static_cast<void>(runtime.execute(limitedTraversal, perSourceBounds,
+                [&edges](const LogicalPlanReadRow &row) {
+                    edges.push_back(std::get<LogicalGraphEdge>(row.values.at("r")).edge_id);
+                    return false;
+                })));
+        EXPECT_EQ(edges, (std::vector<uint64_t>{10U}));
 	}
 
 	TEST(LogicalPlanDirectEdgeRuntimeTest, AcceptsUnorderedPhysicalTopologyAndHonorsEarlyStop) {
@@ -1314,4 +1344,97 @@ namespace graph::query::execution {
 		EXPECT_EQ(delivered, 1U);
 	}
 
+
+    namespace {
+    struct PropertyReuseEnvironment {
+        const char* name; std::optional<std::string> old;
+        PropertyReuseEnvironment(const char* n,const char* value):name(n) {
+            if(const auto* v=std::getenv(n))old=v;
+            set(value);
+        }
+        void set(const char* value) const {
+#ifdef _WIN32
+            _putenv_s(name,value?value:"");
+#else
+            if(value)setenv(name,value,1);else unsetenv(name);
+#endif
+        }
+        ~PropertyReuseEnvironment(){set(old?old->c_str():nullptr);}
+    };
+    struct PropertyReuseFixtureDirectory {
+        std::filesystem::path path;
+        PropertyReuseFixtureDirectory() {
+            const auto base=std::filesystem::temp_directory_path();
+            std::mt19937_64 rng(std::random_device{}());
+            for(unsigned i=0;i<32;++i){
+                auto candidate=base/("zyx_property_view_reuse_"+std::to_string(rng()));
+                std::error_code ec;
+                if(std::filesystem::create_directory(candidate,ec)){path=std::move(candidate);return;}
+            }
+            throw std::runtime_error("could not create unique property test directory");
+        }
+        ~PropertyReuseFixtureDirectory(){std::error_code ec;if(!path.empty())std::filesystem::remove_all(path,ec);}
+    };
+    struct PropertyReuseEvents {
+        int64_t hits=0;
+        static void observe(void* raw,std::string_view key,int64_t value,bool duration) noexcept {
+            if(!duration&&key=="property_page_reuse.hit")static_cast<PropertyReuseEvents*>(raw)->hits+=value;
+        }
+    };
+    }
+
+    TEST(LogicalPlanDirectEdgeRuntimeTest, IsolatedPropertyPageReusePreservesImmutableReadAndOldSnapshot) {
+        PropertyReuseFixtureDirectory temp;
+        PropertyReuseEnvironment ordinary("ZYX_DIAG_ORDINARY_REUSE","7");
+        PropertyReuseEnvironment entity("ZYX_DIAG_ENTITY_WINDOW16","1");
+        PropertyReuseEnvironment directory("ZYX_DIAG_NODE_SINGLE_LEAF","1");
+        PropertyReuseEnvironment property("ZYX_DIAG_PROPERTY_VIEW_REUSE","0");
+        zyx::Database db((temp.path/"graph.db").string());
+        db.open(); db.setThreadPoolSize(1);
+        constexpr int64_t n=2048;
+        auto write=db.beginTransaction();
+        std::vector<int64_t> nodeIds;
+        for(int64_t i=0;i<n;++i)nodeIds.push_back(write.createNode("Ring",{{"id",i},{"v",i}}));
+        write.commit();
+        auto edgeWrite=db.beginTransaction();
+        using Edge=std::tuple<int64_t,int64_t,std::unordered_map<std::string,zyx::Value>>;
+        std::vector<Edge> edges;int64_t expected=0;
+        for(int64_t i=0;i<n;++i)for(int64_t j=0;j<2;++j){
+            const auto dst=(i*13+j*(n/2))%n;
+            expected+=dst;
+            edges.emplace_back(nodeIds[i],nodeIds[dst],std::unordered_map<std::string,zyx::Value>{{"id",i*2+j}});
+        }
+        ASSERT_EQ(edgeWrite.createEdges("E",edges).size(),edges.size());
+        edgeWrite.commit();
+        const std::string query="MATCH (a:Ring)-[e:E]->(b) RETURN SUM(b.v) AS c";
+        auto run=[&](auto& reader) {
+            PropertyReuseEvents events;
+            graph::debug::PerfTrace::ScopedObserver observer(&events,PropertyReuseEvents::observe);
+            auto result=reader.execute(query);
+            if(!result.isSuccess())throw std::runtime_error(result.getError());
+            if(!result.hasNext())throw std::runtime_error("missing result");
+            result.next();
+            return std::pair{std::get<int64_t>(result.get(0)),events.hits};
+        };
+        EXPECT_EQ(run(db).first,expected);
+        property.set("1024");
+        const auto enabled=run(db);
+        EXPECT_EQ(enabled.first,expected);
+        EXPECT_GT(enabled.second,0);
+        auto old=db.beginTransaction();
+        const auto oldBefore=run(old);
+        auto update=db.beginTransaction();
+        auto result=update.execute("MATCH (n:Ring) WHERE n.id=0 SET n.v=10000");
+        ASSERT_TRUE(result.isSuccess())<<result.getError();
+        update.commit();
+        const auto oldAfter=run(old);
+        EXPECT_EQ(oldBefore.first,expected);
+        EXPECT_EQ(oldAfter.first,expected);
+        EXPECT_EQ(oldBefore.second,0);
+        EXPECT_EQ(oldAfter.second,0);
+        const auto fresh=run(db);
+        EXPECT_GT(fresh.first,expected);
+        EXPECT_GT(fresh.second,0);
+        old.rollback();db.close();
+    }
 } // namespace graph::query::execution
