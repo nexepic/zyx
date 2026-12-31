@@ -95,6 +95,7 @@
 		size_t pagesRead = 0U;
 		PageId previousPage{};
 		std::optional<SlottedPagePinnedRead> pinned;
+        std::shared_ptr<const QueryPropertyPageReuse::Entry> cachedView;
 		SlottedPage *copied = nullptr;
 		bool tryPinned = true;
 		for (const size_t ownerIndex : present) {
@@ -104,7 +105,7 @@
                 // values. Drop decoded images and reacquire its authenticated
                 // page without replaying already delivered owners.
                 if (runs) runs->flush();
-                pinned.reset(); copied = nullptr; previousPage = {};
+                cachedView.reset(); pinned.reset(); copied = nullptr; previousPage = {};
                 sourceEpoch = data_epoch_;
             }
 			if (cancellation_ != nullptr) cancellation_->check();
@@ -113,17 +114,24 @@
                 if (runs) runs->flush(); // Consume text borrows before releasing the old page pin.
 				previousPage = location.page_id;
 				++pagesRead;
-				pinned.reset();
+				cachedView.reset();
+                pinned.reset();
 				copied = nullptr;
                 if (current_page_.has_value() && current_page_id_ == location.page_id) {
 					copied = &*current_page_;
 				} else {
                     current_page_.reset(); current_page_id_ = {};
 					if (tryPinned) {
-                        debug::PerfTrace::addValue("native_graph.read.property_selected_page_acquisition", 1);
-						pinned = store_->pages_.readPinned(snapshot, location.page_id, BufferPoolReadHint::BPRH_SEQUENTIAL);
+                        if(auto*scope=QueryPropertyPageReuse::current)
+                            cachedView=scope->find(store_,snapshot,data_epoch_,location.page_id);
+                        if(!cachedView){
+                            debug::PerfTrace::addValue("native_graph.read.property_selected_page_acquisition", 1);
+                            pinned = store_->pages_.readPinned(snapshot, location.page_id, BufferPoolReadHint::BPRH_SEQUENTIAL);
+                            if(pinned)if(auto*scope=QueryPropertyPageReuse::current)
+                                scope->remember(store_,snapshot,data_epoch_,location.page_id,*pinned);
+                        }
                     }
-					if (!pinned.has_value()) {
+                    if (!pinned.has_value() && !cachedView) {
 						// Disabled or saturated pools cannot lend an image. Avoid
 						// repeating a failed pin route for every remaining page.
 						tryPinned = false;
@@ -140,10 +148,11 @@
                     (*sink)(ownerIndex, column, std::move(value));
                 };
             bool streamed = false;
-			if (pinned.has_value()) {
-				const auto bytes = pinned->page.read({location.page_id, location.slot_id, location.slot_generation});
+			if (pinned.has_value() || cachedView) {
+                const auto &pageView = cachedView ? *cachedView->view : pinned->page;
+                const auto bytes = pageView.read({location.page_id, location.slot_id, location.slot_generation});
                 if (sink && store_->emitSelectedEntityProperties(keys[ownerIndex], location,
-                        pinned->page.pageId(), pinned->page.ownerKind(), bytes, keyTokens, ownerIndex,
+                        pageView.pageId(), pageView.ownerKind(), bytes, keyTokens, ownerIndex,
                         *sink, scalarOutput ? *scalarOutput : bufferedScalar, textOutput, admission, cancellation_)) {
                     if (cancellation_) cancellation_->check();
                     debug::PerfTrace::addValue("native_graph.read.property_selected_borrowed_owners", 1);
@@ -151,7 +160,7 @@
                 }
 				if (runs) runs->flush();
 				decoded = store_->decodeSelectedEntityProperties(snapshot, keys[ownerIndex], location,
-						pinned->page.pageId(), pinned->page.ownerKind(), bytes, keyTokens, admission, sink ? &emitCell : nullptr);
+						pageView.pageId(), pageView.ownerKind(), bytes, keyTokens, admission, sink ? &emitCell : nullptr);
                 streamed = sink && EntityPropertyLargeValueReferenceCodec::hasMagic(bytes);
 				debug::PerfTrace::addValue("native_graph.read.property_selected_borrowed_owners", 1);
 			} else {

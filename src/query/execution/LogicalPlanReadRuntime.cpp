@@ -1,3 +1,9 @@
+#include "graph/storage/relocatable/property/QueryPropertyPageReuse.hpp"
+#include "graph/storage/relocatable/metadata/QueryDirectoryLeafReuse.hpp"
+#include "graph/storage/relocatable/entity/QueryEntityViewReuse.hpp"
+#include "graph/storage/relocatable/adjacency/QueryAdjacencyReuse.hpp"
+#include <cstdlib>
+#include "graph/storage/relocatable/adjacency/NativeAdjacencySpanUpperBound.hpp"
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 #include <exception>
 #include "graph/utils/AdmissionPmrContainers.hpp"

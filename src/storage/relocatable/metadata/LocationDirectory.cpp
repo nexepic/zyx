@@ -1,3 +1,4 @@
+#include "graph/storage/relocatable/metadata/QueryDirectoryLeafReuse.hpp"
 /**
  * @file LocationDirectory.cpp
  * @brief Explicit codecs and COW trees for Page and Extent directories.
@@ -1247,6 +1248,8 @@ namespace graph::storage {
 						}
 						previous_leaf_ordinal = childOrdinal;
 						leaf_ordinal = childOrdinal;
+                        if(requested_entity_ids.size()==2U)if(auto*scope=QueryDirectoryLeafReuse::current)scope->remember(pages,*pages->storageIO(),superblock,directory_type,childOrdinal,*candidate);
+                        if(requested_entity_ids.size()==1U)if(auto*scope=QueryDirectoryLeafReuse::current)scope->rememberSingle(pages,*pages->storageIO(),superblock,directory_type,childOrdinal,*candidate);
 						leaf_entry_index = static_cast<size_t>(std::lower_bound(
 								candidate->entries.begin(), candidate->entries.end(), next_logical_id,
 								[](const LocationLeafEntry &entry, const uint64_t id) {
@@ -2659,6 +2662,8 @@ namespace graph::storage {
 			previousId = entityId;
 		}
 
+		if(auto*scope=QueryDirectoryLeafReuse::current)if(scope->findSingle(&pages_,*pages_.storageIO(),superblock,directoryType,entityIds,results,cancellation))return;
+        if(auto*scope=QueryDirectoryLeafReuse::current)if(scope->findPair(&pages_,*pages_.storageIO(),superblock,directoryType,entityIds,results,cancellation))return;
 		LocationDirectoryRangeCursor cursor = openRangeCursor(
 				superblock, directoryType, entityIds.front(), entityIds.back(), cancellation);
 		cursor.implementation_->requested_entity_ids = entityIds;

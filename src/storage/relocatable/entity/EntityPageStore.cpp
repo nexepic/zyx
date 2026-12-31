@@ -1,3 +1,4 @@
+#include "graph/storage/relocatable/entity/QueryEntityViewReuse.hpp"
 /**
  * @file EntityPageStore.cpp
  * @brief Snapshot-safe Node and Edge persistence on fixed relocatable pages.
@@ -258,11 +259,11 @@ namespace graph::storage {
 			fail(FormatError::FERR_INVALID_HEADER,
 				 "relocatable Entity Map Node entry has an invalid logical ID, Page ID, or slot generation");
 		}
-		ReadPage loaded = loadReadPage(snapshot, location.page_id, EntityPageRecordKind::EPRK_NODE);
+		auto loaded = diagnosticEntityReadPage(this,snapshot,location.page_id,EntityPageRecordKind::EPRK_NODE,[&]{return loadReadPage(snapshot, location.page_id, EntityPageRecordKind::EPRK_NODE);});
 		// EntityPage's generation-aware lookup rejects an unavailable slot before
 		// returning. An Entity Map lookup is therefore total at this layer.
 		const std::optional<NodeEntityRecord> record =
-				loaded.page.findNode(location.slot_id, location.slot_generation, location.entity_id);
+				loaded.view().findNode(location.slot_id, location.slot_generation, location.entity_id);
 		return *record;
 	}
 
@@ -326,18 +327,17 @@ namespace graph::storage {
 			const EntityPageLocation &rhs = *locations[right];
 			return lhs.page_id != rhs.page_id ? lhs.page_id < rhs.page_id : lhs.slot_id < rhs.slot_id;
 		});
-		std::optional<ReadPage> current;
+		std::optional<DiagnosticEntityReadPage<ReadPage>> current;
 		PageId currentPage{};
 		size_t pinnedPages = 0U;
 		for (const size_t index: present) {
 			const EntityPageLocation &location = *locations[index];
 			if (!current.has_value() || location.page_id != currentPage) {
-				current.emplace(loadReadPage(snapshot, location.page_id, EntityPageRecordKind::EPRK_NODE,
-														 BufferPoolReadHint::BPRH_SEQUENTIAL));
+				current.emplace(diagnosticEntityReadPage(this,snapshot,location.page_id,EntityPageRecordKind::EPRK_NODE,[&]{return loadReadPage(snapshot, location.page_id, EntityPageRecordKind::EPRK_NODE,BufferPoolReadHint::BPRH_SEQUENTIAL);}));
 				currentPage = location.page_id;
 				++pinnedPages;
 			}
-			result[index] = current->page.findNode(location.slot_id, location.slot_generation, location.entity_id);
+			result[index] = current->view().findNode(location.slot_id, location.slot_generation, location.entity_id);
 		}
 		if (traceValues) {
 			debug::PerfTrace::addValue("native_graph.read.node_sorted_batch_entity_page_pins",
@@ -418,18 +418,17 @@ namespace graph::storage {
 			const EntityPageLocation &rhs = *locations[right];
 			return lhs.page_id != rhs.page_id ? lhs.page_id < rhs.page_id : lhs.slot_id < rhs.slot_id;
 		});
-		std::optional<ReadPage> current;
+		std::optional<DiagnosticEntityReadPage<ReadPage>> current;
 		PageId currentPage{};
 		size_t pinnedPages = 0U;
 		for (const size_t index: present) {
 			const EntityPageLocation &location = *locations[index];
 			if (!current.has_value() || location.page_id != currentPage) {
-				current.emplace(loadReadPage(snapshot, location.page_id, EntityPageRecordKind::EPRK_EDGE,
-														 BufferPoolReadHint::BPRH_SEQUENTIAL));
+				current.emplace(diagnosticEntityReadPage(this,snapshot,location.page_id,EntityPageRecordKind::EPRK_EDGE,[&]{return loadReadPage(snapshot, location.page_id, EntityPageRecordKind::EPRK_EDGE,BufferPoolReadHint::BPRH_SEQUENTIAL);}));
 				currentPage = location.page_id;
 				++pinnedPages;
 			}
-			result[index] = current->page.findEdge(location.slot_id, location.slot_generation, location.entity_id);
+			result[index] = current->view().findEdge(location.slot_id, location.slot_generation, location.entity_id);
 		}
 		if (traceValues) {
 			debug::PerfTrace::addValue("native_graph.read.edge_sorted_batch_entity_page_pins",
@@ -487,9 +486,9 @@ namespace graph::storage {
 			fail(FormatError::FERR_INVALID_HEADER,
 				 "relocatable Entity Map Edge entry has an invalid logical ID, Page ID, or slot generation");
 		}
-		ReadPage loaded = loadReadPage(snapshot, location.page_id, EntityPageRecordKind::EPRK_EDGE);
+		auto loaded = diagnosticEntityReadPage(this,snapshot,location.page_id,EntityPageRecordKind::EPRK_EDGE,[&]{return loadReadPage(snapshot, location.page_id, EntityPageRecordKind::EPRK_EDGE);});
 		const std::optional<EdgeEntityRecord> record =
-				loaded.page.findEdge(location.slot_id, location.slot_generation, location.entity_id);
+				loaded.view().findEdge(location.slot_id, location.slot_generation, location.entity_id);
 		return *record;
 	}
 

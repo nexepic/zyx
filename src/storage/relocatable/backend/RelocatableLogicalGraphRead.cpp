@@ -1,3 +1,4 @@
+#include "graph/storage/relocatable/adjacency/NativeAdjacencySpanUpperBound.hpp"
 #include "graph/storage/LogicalGraphNodeScan.hpp"
 #include "graph/storage/LogicalGraphJointPropertyRead.hpp"
 #include "graph/storage/relocatable/property/BudgetedPresenceScope.hpp"
@@ -48,6 +49,7 @@ namespace graph::storage {
 
 	class RelocatableLogicalGraphReadSnapshot final : public LogicalGraphVectorSearchSnapshot, public LogicalGraphNodeScanProvider, public LogicalQueryScratchProvider,
             public AdmittedNodeLabelRead,
+            public NativeAdjacencySpanUpperBound,
 #if defined(ZYX_ENABLE_STORAGE_TEST_HOOKS) || (defined(ZYX_EXPERIMENTAL_BUDGETED_PRESENCE) && ZYX_EXPERIMENTAL_BUDGETED_PRESENCE)
             public LogicalGraphBudgetedNonNullProvider,
 #endif
@@ -756,6 +758,14 @@ namespace graph::storage {
 			}
 
 			[[nodiscard]] bool supportsNativeBatchAdjacentEdgeRefs() const override { return true; }
+            [[nodiscard]] std::optional<size_t> nativeDirectionalAdjacencyUpperBound() const noexcept override {
+                const uint64_t next = snapshot_.metadataSnapshot().superblock().next_logical_edge_id;
+                if (next == 0U || next > std::numeric_limits<size_t>::max()) return std::nullopt;
+                // Monotonic allocated edge-ID high water; reservations and
+                // deletes make it overestimate rather than an exact row count.
+                // Keep the extra boundary entry conservative.
+                return static_cast<size_t>(next);
+            }
 
             [[nodiscard]] bool hasImmutableReadIdentity() const noexcept override { return true; }
 

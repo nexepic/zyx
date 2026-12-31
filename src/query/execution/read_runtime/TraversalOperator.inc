@@ -9,7 +9,31 @@
 						direct.has_value()) {
 						return *direct;
 					}
-					return visitOperator(requireOnlyChild(traversal), state, [&](LogicalPlanReadRow row) {
+					// Isolation-only: test the previously verified bounded same-snapshot caches
+                    // on an ordinary, single-hop, materialized read. No read-ahead, order, cap,
+                    // row pipeline or storage layout changes. Each cache still authenticates
+                    // its actual native pin/store/owner on use and falls back on admission.
+                    const auto &ordinaryChild = requireOnlyChild(traversal);
+                    const auto *ordinaryScan = dynamic_cast<const logical::LogicalNodeScan *>(&ordinaryChild);
+                    const char *ordinaryFlags = std::getenv("ZYX_DIAG_ORDINARY_REUSE");
+                    const char ordinaryMode = ordinaryFlags && ordinaryFlags[0] >= '0' && ordinaryFlags[0] <= '7' && ordinaryFlags[1] == '\0' ? ordinaryFlags[0] - '0' : 0;
+                    const bool ordinaryEligible = ordinaryMode != 0 && state.shared.allow_deferred_entity_refs
+                        && state.shared.allow_cross_row_entity_batches && !state.shared.mutation_selection
+                        && state.shared.snapshot.hasImmutableReadIdentity()
+                        && dynamic_cast<const storage::NativeAdjacencySpanUpperBound *>(&state.shared.snapshot)
+                        && traversal.getDirection() == "out"
+                        && ordinaryScan && ordinaryScan->getVariable() == traversal.getSourceVar()
+                        && !ordinaryScan->getLabels().empty() && ordinaryScan->getPropertyPredicates().empty()
+                        && ordinaryScan->getRangePredicates().empty() && !ordinaryScan->getCompositeEquality().has_value()
+                        && ordinaryScan->getParameterPropertyPredicates().empty()
+                        && traversal.getEdgeProperties().empty() && traversal.getTargetProperties().empty();
+                    storage::QueryAdjacencyReuse ordinaryCursor(ordinaryEligible && (ordinaryMode & 1), ordinaryEligible && (ordinaryMode & 1));
+                    const char *edgeWindow = std::getenv("ZYX_DIAG_ENTITY_WINDOW16");
+                    storage::QueryEntityViewReuse ordinaryEntity(ordinaryEligible && (ordinaryMode & 2), ordinaryEligible && (ordinaryMode & 2) && edgeWindow && edgeWindow[0]=='1' && edgeWindow[1]=='\0');
+                    const char *singleNodeLeaf = std::getenv("ZYX_DIAG_NODE_SINGLE_LEAF");
+                    storage::QueryDirectoryLeafReuse ordinaryDirectory(ordinaryEligible && (ordinaryMode & 4), ordinaryEligible && (ordinaryMode & 4) && singleNodeLeaf && singleNodeLeaf[0] == '1' && singleNodeLeaf[1] == '\0');
+                    debug::PerfTrace::addValue("ordinary_reuse.eligible", ordinaryEligible ? 1 : 0);
+                    return visitOperator(requireOnlyChild(traversal), state, [&](LogicalPlanReadRow row) {
 						const LogicalPlanReadValue &sourceBinding = requireBinding(row, traversal.getSourceVar());
 						// The child scan has already validated source predicates. Traversal only
 						// needs the stable identity, so retain deferred native references.
@@ -496,11 +520,11 @@
 								};
 								for (;;) {
 									const size_t remaining = state.shared.bounds.maximum_edges_per_node - sourceEdges;
-									if (remaining == 0U) {
-										return true;
-									}
-									const size_t pageRecords =
-											std::min(remaining, state.shared.bounds.maximum_adjacency_page_records);
+                                    const size_t totalRemaining = state.shared.bounds.maximum_edge_records - state.shared.ordinary_relationship_visits;
+                                    // An exhausted limit does not prove that this direction has a record.
+                                    // With no certified continuation, probe just one, preserving native validation.
+                                    const size_t pageRecords = std::max<size_t>(1U,
+                                        std::min({remaining, totalRemaining, state.shared.bounds.maximum_adjacency_page_records}));
 									MaterializedByteReservation referenceBytes(&state.shared.materialized_budget);
 									const auto page = readReferencePageBudgeted(state, sourceNodeId, adjacencyDirection, continuation, pageRecords, referenceBytes);
 									if (page.edges.size() > pageRecords ||
@@ -529,7 +553,16 @@
 											throw std::runtime_error("logical graph backend returned an invalid "
 																	 "adjacent Edge reference");
 										}
-										incrementBounded(sourceEdges,
+										// Count an examined native relationship before type/label rejection,
+                                        // duplicate path visits and BOTH self-loop suppression. This counter
+                                        // is shared by ordinary native reference expansions in this query.
+                                        if (sourceEdges == state.shared.bounds.maximum_edges_per_node)
+                                            throw std::runtime_error("logical-plan Traversal exceeded its per-Node Edge bound");
+                                        if (state.shared.ordinary_relationship_visits == state.shared.bounds.maximum_edge_records)
+                                            throw std::runtime_error("logical-plan Traversal exceeded its total Edge bound");
+                                        ++state.shared.ordinary_relationship_visits;
+                                        debug::PerfTrace::addValue("ordinary_cap.examined",1);
+                                        incrementBounded(sourceEdges,
 														 "logical-plan Traversal per-Node Edge counter overflowed");
 										incrementBounded(state.task.stats.edges_scanned,
 														 "logical-plan read runtime Edge counter overflowed");
@@ -547,7 +580,9 @@
 										// lookahead bound. After reaching it, use scalar delivery.
 										const bool reachedLookaheadEnd = labelReader &&
 												state.task.stats.edges_scanned >= state.shared.bounds.maximum_rows;
-										if ((pendingReferences.size() >= batchCapacity || reachedLookaheadEnd) &&
+										if ((pendingReferences.size() >= batchCapacity || reachedLookaheadEnd ||
+                                             sourceEdges == state.shared.bounds.maximum_edges_per_node ||
+                                             state.shared.ordinary_relationship_visits == state.shared.bounds.maximum_edge_records) &&
 												!flushReferences()) {
 											return false;
 										}
@@ -565,17 +600,20 @@
 										throw std::runtime_error("logical graph backend returned an invalid adjacency "
 																 "reference continuation");
 									}
-									continuation = page.continuation;
+									// Only reject a proved continuation after delivering admitted rows.
+                                    // A downstream LIMIT may have stopped above; exact exhaustion succeeds.
+                                    if (sourceEdges == state.shared.bounds.maximum_edges_per_node)
+                                        throw std::runtime_error("logical-plan Traversal exceeded its per-Node Edge bound");
+                                    if (state.shared.ordinary_relationship_visits == state.shared.bounds.maximum_edge_records)
+                                        throw std::runtime_error("logical-plan Traversal exceeded its total Edge bound");
+                                    continuation = page.continuation;
 								}
 							}
 							for (;;) {
 								const size_t remaining = state.shared.bounds.maximum_edges_per_node - sourceEdges;
-								if (remaining == 0U) { // ZYX_COV_EXCL_LINE: a full adjacency bound returns immediately
-													   // after the preceding page.
-									return true;
-								}
-								const size_t pageRecords =
-										std::min(remaining, state.shared.bounds.maximum_adjacency_page_records);
+                                    const size_t totalRemaining = state.shared.bounds.maximum_edge_records - state.shared.ordinary_relationship_visits;
+                                    const size_t pageRecords = std::max<size_t>(1U,
+                                      std::min({remaining,totalRemaining,state.shared.bounds.maximum_adjacency_page_records}));
 								MaterializedByteReservation topologyBytes(&state.shared.materialized_budget);
 								MaterializedByteReservation fullPageBytes(&state.shared.materialized_budget);
 								std::optional<storage::LogicalGraphAdjacencyPage> fullPage;
@@ -830,7 +868,13 @@
 										throw std::runtime_error(
 												"logical graph backend returned an invalid adjacent Edge");
 									}
-									incrementBounded(sourceEdges,
+									if (sourceEdges == state.shared.bounds.maximum_edges_per_node)
+                                            throw std::runtime_error("logical-plan Traversal exceeded its per-Node Edge bound");
+                                        if (state.shared.ordinary_relationship_visits == state.shared.bounds.maximum_edge_records)
+                                            throw std::runtime_error("logical-plan Traversal exceeded its total Edge bound");
+                                        ++state.shared.ordinary_relationship_visits;
+                                        debug::PerfTrace::addValue("ordinary_cap.examined",1);
+                                        incrementBounded(sourceEdges,
 													 "logical-plan Traversal per-Node Edge counter overflowed");
 									incrementBounded(state.task.stats.edges_scanned,
 													 "logical-plan read runtime Edge counter overflowed");
@@ -1020,8 +1064,7 @@
 										}
 									}
 								}
-								if (!pageContinuation.has_value() ||
-									sourceEdges == state.shared.bounds.maximum_edges_per_node) {
+								if (!pageContinuation.has_value()) {
 									return true;
 								}
 								if (pageContinuation->previous_edge_id == 0U || pageContinuation->next_edge_id == 0U ||
@@ -1029,7 +1072,11 @@
 									throw std::runtime_error(
 											"logical graph backend returned an invalid adjacency continuation");
 								}
-								continuation = pageContinuation;
+								if (sourceEdges == state.shared.bounds.maximum_edges_per_node)
+                                        throw std::runtime_error("logical-plan Traversal exceeded its per-Node Edge bound");
+                                    if (state.shared.ordinary_relationship_visits == state.shared.bounds.maximum_edge_records)
+                                        throw std::runtime_error("logical-plan Traversal exceeded its total Edge bound");
+                                    continuation = pageContinuation;
 							}
 						};
 						if (direction == "out" || direction == "both") {

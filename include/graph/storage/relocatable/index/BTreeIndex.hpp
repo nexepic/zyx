@@ -61,6 +61,13 @@ namespace graph::storage {
 			[[nodiscard]] std::optional<BTreePageEntry> next(const std::function<void(size_t)> &boundaryKeyAdmission = {});
 			[[nodiscard]] std::optional<BTreeFixedKey> nextFixedKey(const std::function<void(size_t)> &boundaryKeyAdmission = {});
 			[[nodiscard]] size_t fixedKeyWidth() const noexcept;
+            // Isolation-only: original certified route and full decoded leaf remain owned.
+            [[nodiscard]] bool canRetainQueryLeaf() const noexcept;
+            [[nodiscard]] bool resetWithinCertifiedLeaf(const MetadataSnapshotPin &snapshot,
+                std::span<const std::byte> lowerBound, size_t maximumEntries);
+            [[nodiscard]] const BTreePageEntry *nextBorrowedForQuery(
+                const std::function<void(size_t)> &boundaryKeyAdmission);
+
 
 		private:
 			struct State;

@@ -1026,13 +1026,13 @@
 				return std::nullopt;
 			}
 			const logical::LogicalAggItem &count = aggregations.front();
-			if (count.functionName != "count" || count.distinct || count.alias.empty() || count.extraArg ||
-				!count.argument) {
+			if (count.functionName != "count" || count.distinct || count.alias.empty() || count.extraArg) {
 				return std::nullopt;
 			}
 			const auto *countVariable =
 					dynamic_cast<const expressions::VariableReferenceExpression *>(count.argument.get());
-			if (countVariable == nullptr || countVariable->hasProperty()) {
+			const bool countStar = !count.argument;
+            if (!countStar && (countVariable == nullptr || countVariable->hasProperty())) {
 				return std::nullopt;
 			}
 
@@ -1043,7 +1043,7 @@
 			}
 			const auto &traversal = dynamic_cast<const logical::LogicalTraversal &>(*aggregateChildren.front());
 			if (traversal.getEdgeVar().empty() || traversal.getTargetVar().empty() ||
-				countVariable->getVariableName() != traversal.getTargetVar() ||
+				(!countStar && countVariable->getVariableName() != traversal.getTargetVar()) ||
 				!traversal.getEdgeProperties().empty()) {
 				return std::nullopt;
 			}
@@ -1061,6 +1061,17 @@
 			if (seed.getVariable() != traversal.getSourceVar()) {
 				return std::nullopt;
 			}
+            // Narrow diagnostic route: only ordinary outgoing, labeled, property-free
+            // native scans. Do not take over unlabelled direct COUNT or BOTH.
+            if (countStar && (traversal.getDirection() != "out" ||
+                (seed.getLabels().empty() && traversal.getTargetLabels().empty()) ||
+                !seed.getPropertyPredicates().empty() || !seed.getRangePredicates().empty() ||
+                seed.getCompositeEquality().has_value() || !traversal.getTargetProperties().empty() ||
+                !state.shared.snapshot.supportsNativeBatchAdjacentEdgeRefs() ||
+                !state.shared.snapshot.supportsNativeAdjacentEdgeRefScans() ||
+                !state.shared.snapshot.supportsNodeExistenceProbes() ||
+                !state.shared.snapshot.supportsBatchAdjacencyReferenceBufferAdmission()))
+                return std::nullopt;
 			std::optional<uint64_t> relationshipTypeToken;
 			if (!traversal.getEdgeType().empty() &&
 				state.shared.snapshot.supportsNativeRelationshipTypeTokens(traversal.getEdgeType())) {
@@ -1083,6 +1094,7 @@
 
 			debug::ScopedPerfTimer timer("logical_plan.anchored_relationship_count");
 			size_t inputRows = 0U;
+            size_t localTotalEdges = 0U;
 			const bool supportsExistenceProbes = state.shared.snapshot.supportsNodeExistenceProbes();
 			const auto visitSource = [&](LogicalPlanReadRow row) {
 				const LogicalPlanReadValue &sourceBinding = requireBinding(row, traversal.getSourceVar());
@@ -1401,7 +1413,10 @@
 							throw std::runtime_error(
 									"logical graph backend returned an invalid anchored relationship topology");
 						}
-						++sourceEdges;
+						if (localTotalEdges == state.shared.bounds.maximum_edge_records)
+                            throw std::runtime_error("logical-plan anchored relationship count exceeded its total Edge bound");
+                        ++localTotalEdges;
+                        ++sourceEdges;
 						incrementBounded(state.task.stats.edges_scanned,
 										 "logical-plan anchored relationship Edge counter overflowed");
 						if (traversal.getDirection() == "both" &&
@@ -1565,7 +1580,8 @@
 			if (!canUseGlobalSourceSet) {
 				static_cast<void>(visitOperator(seed, state, sourceVisitor));
 			} else {
-				std::vector<uint64_t> sourceIds;
+				detail::BudgetMemoryResource globalMemory(state.shared.materialized_budget);
+                utils::AdmissionPmrVector<uint64_t> sourceIds(&globalMemory);
 				sourceIds.reserve(std::min(state.shared.bounds.maximum_node_records,
 										   state.shared.bounds.maximum_adjacency_page_records * size_t{2U}));
 				static_cast<void>(visitOperator(seed, state, [&](LogicalPlanReadRow row) {
@@ -1581,10 +1597,45 @@
 					sourceIds.push_back(sourceId);
 					return true;
 				}));
-				std::ranges::sort(sourceIds);
-				sourceIds.erase(std::unique(sourceIds.begin(), sourceIds.end()), sourceIds.end());
+				detail::sortUniqueIdsGuarded(sourceIds, [&] { checkGuardNow(state); });
 				const size_t globalSourceThreshold = std::max<size_t>(1U, state.shared.bounds.maximum_adjacency_page_records);
-				if (sourceIds.size() < globalSourceThreshold) {
+				// A native span scan charges examined index entries between selected
+                // source IDs. For sparse sets retain per-source traversal with the
+                // actual cumulative relationship limit instead of misreading span
+                // exhaustion as an actual selected relationship excess.
+                bool contiguousSources = true;
+                for(size_t i=1; i<sourceIds.size(); ++i) {
+                    checkGuard(state);
+                    if(sourceIds[i]-sourceIds[i-1]!=1U) { contiguousSources=false; break; }
+                }
+                // For sparse sets only use the existing fast span when the
+                // immutable native pin supplies a conservative directional
+                // high-water bound that fits the unchanged total cap.
+                bool spanFits = contiguousSources;
+                if (!spanFits) {
+                    if (const auto *proof = dynamic_cast<const storage::NativeAdjacencySpanUpperBound *>(&state.shared.snapshot)) {
+                        if (const auto upper = proof->nativeDirectionalAdjacencyUpperBound(); upper.has_value()) {
+                            const size_t directions = traversal.getDirection()=="both" ? 2U : 1U;
+                            spanFits = *upper <= state.shared.bounds.maximum_edge_records / directions;
+                        }
+                    }
+                }
+                debug::PerfTrace::addValue("logical_plan.anchored_sparse_span_fits", !contiguousSources && spanFits ? 1 : 0);
+                if (sourceIds.size() < globalSourceThreshold || !spanFits) {
+                    // Diagnostic-only composition of already verified bounded cursor reuse with
+                    // the exact V4 selected-source fallback. Scope ends before this snapshot.
+                    const char* diagReuse = std::getenv("ZYX_DIAG_SELECTED_CURSOR_REUSE");
+                    const bool diagEnable = diagReuse && std::string_view(diagReuse) == "1"
+                        && traversal.getDirection() != "both"
+                        && dynamic_cast<const storage::NativeAdjacencySpanUpperBound*>(&state.shared.snapshot);
+                    storage::QueryAdjacencyReuse diagScope(diagEnable, diagEnable);
+                    const char* evFlag=std::getenv("ZYX_DIAG_ENTITY_VIEW_REUSE");
+                    storage::QueryEntityViewReuse evScope(diagEnable && evFlag && std::string_view(evFlag)=="1");
+                    const char* directoryFlag=std::getenv("ZYX_DIAG_DIRECTORY_LEAF_REUSE");
+                    storage::QueryDirectoryLeafReuse directoryScope(diagEnable && directoryFlag && std::string_view(directoryFlag)=="1");
+
+                    debug::PerfTrace::addValue("diag.selected_cursor_scope", diagEnable ? 1 : 0);
+
 					for (const uint64_t sourceId: sourceIds) {
 						LogicalPlanReadRow row;
 						row.values.emplace(traversal.getSourceVar(),
@@ -1595,40 +1646,57 @@
 					struct PendingGlobalEdge {
 						uint64_t target_node_id = 0U;
 					};
-					std::unordered_set<uint64_t> sourceSet;
+					utils::AdmissionPmrUnorderedSet<uint64_t> sourceSet(&globalMemory);
 					sourceSet.reserve(sourceIds.size());
 					for (const uint64_t sourceId: sourceIds) {
 						static_cast<void>(sourceSet.insert(sourceId));
 					}
-					std::unordered_map<uint64_t, size_t> sourceEdgeCounts;
+					utils::AdmissionPmrUnorderedMap<uint64_t, size_t> sourceEdgeCounts(&globalMemory);
 					sourceEdgeCounts.reserve(sourceIds.size());
 					size_t globalEdgesScanned = 0U;
-					std::vector<PendingGlobalEdge> pending;
-					const size_t globalBatchCapacity =
-							std::max<size_t>(1U, std::min(state.shared.bounds.maximum_adjacency_page_records,
-														  state.shared.bounds.maximum_edge_records));
+					utils::AdmissionPmrVector<PendingGlobalEdge> pending(&globalMemory);
+					// Conservative diagnostic policy: preserve the ordinary 1024
+                    // pending size under constrained local or parent headroom.
+                    // This is advisory only; true admission still enforces caps.
+                    size_t endpointWindow = state.shared.bounds.maximum_adjacency_page_records;
+                    if (endpointWindow == 1024U) {
+                        const size_t headroom = state.shared.materialized_budget.availableWithParent();
+                        if (headroom >= 16U*1024U*1024U) endpointWindow=8192U;
+                        else if (headroom >= 8U*1024U*1024U) endpointWindow=4096U;
+                    }
+                    const size_t globalBatchCapacity = std::max<size_t>(1U,
+                        std::min(endpointWindow, state.shared.bounds.maximum_edge_records));
+                    debug::PerfTrace::addValue("logical_plan.anchored_global_endpoint_window", static_cast<int64_t>(globalBatchCapacity));
 					pending.reserve(globalBatchCapacity);
 					const auto flushGlobal = [&]() {
 						if (pending.empty()) {
 							return;
 						}
-						std::vector<uint64_t> targetIds;
-						targetIds.reserve(pending.size());
+						utils::AdmissionPmrVector<uint64_t> targetIds(&globalMemory);
+                        targetIds.reserve(pending.size());
 						for (const PendingGlobalEdge &candidate: pending) {
 							targetIds.push_back(candidate.target_node_id);
 						}
 						detail::sortUniqueIdsGuarded(targetIds, [&] {
 							if (state.shared.context != nullptr) state.shared.context->checkGuardNow();
 						});
-						const std::vector<bool> present = state.shared.snapshot.containsNodesSorted(targetIds);
+						MaterializedByteReservation existsBytes(&state.shared.materialized_budget);
+                        existsBytes.set((targetIds.size()+7U)/8U);
+                        const std::vector<bool> present = state.shared.snapshot.containsNodesSorted(targetIds);
+                        existsBytes.set((present.capacity()+7U)/8U);
 						if (present.size() != targetIds.size()) {
 							throw std::runtime_error(
 									"logical graph backend changed anchored global target existence cardinality");
 						}
-						const std::vector<bool> labelsMatch = traversal.getTargetLabels().empty()
-																	  ? std::vector<bool>(targetIds.size(), true)
-																	  : state.shared.snapshot.readNodeLabelMatchesSorted(
-																				targetIds, traversal.getTargetLabels());
+						MaterializedByteReservation labelBytes(&state.shared.materialized_budget);
+                        labelBytes.set((targetIds.size()+7U)/8U);
+                        std::vector<bool> labelsMatch;
+                        if (traversal.getTargetLabels().empty()) labelsMatch.assign(targetIds.size(), true);
+                        else if (const auto *reader = dynamic_cast<const storage::AdmittedNodeLabelRead *>(&state.shared.snapshot))
+                            labelsMatch = reader->readNodeLabelsWithAdmission(targetIds, traversal.getTargetLabels(),
+                                [&](size_t bytes) { checkGuardNow(state); labelBytes.set(bytes); });
+                        else labelsMatch = state.shared.snapshot.readNodeLabelMatchesSorted(targetIds, traversal.getTargetLabels());
+                        labelBytes.set((labelsMatch.capacity()+7U)/8U);
 						if (labelsMatch.size() != targetIds.size()) {
 							throw std::runtime_error(
 									"logical graph backend changed anchored global target label cardinality");
@@ -1651,15 +1719,12 @@
 						pending.clear();
 					};
 					const auto visitGlobalDirection = [&](const storage::LogicalGraphReadDirection direction) {
-						if (globalEdgesScanned == state.shared.bounds.maximum_edge_records) {
-							throw std::runtime_error(
-									"logical-plan anchored global relationship count exceeded its Edge bound");
-						}
-						const size_t remaining = state.shared.bounds.maximum_edge_records - globalEdgesScanned;
+						// One boundary probe is permitted even when the exact total
+                        // has been reached: an empty second direction need not fail.
+                        const size_t remaining = state.shared.bounds.maximum_edge_records - globalEdgesScanned;
 						const size_t edgeVisitBound =
 								checkedSizeAdd(remaining, 1U, "logical-plan anchored global Edge bound overflowed");
-						state.shared.snapshot.visitAdjacentEdgeRefsForNodes(
-								sourceIds, direction, edgeVisitBound, [&](const storage::EntityRef &reference) {
+						const auto consumeGlobal = [&](const storage::EntityRef &reference) {
 									checkGuard(state);
 									validateEdgeRef(reference, "logical-plan anchored global relationship count "
 															   "received an invalid or Node reference");
@@ -1702,9 +1767,14 @@
 									if (pending.size() >= globalBatchCapacity) {
 										flushGlobal();
 									}
-									return true;
-								});
-					};
+                                    return true;
+                                };
+                        if (state.shared.snapshot.supportsBatchAdjacencyReferenceBufferAdmission()) {
+                            MaterializedByteReservation adjacencyBytes(&state.shared.materialized_budget);
+                            state.shared.snapshot.visitAdjacentEdgeRefsForNodesWithBufferAdmission(sourceIds, direction, edgeVisitBound,
+                                consumeGlobal, [&](size_t bytes) { checkGuardNow(state); adjacencyBytes.set(bytes); });
+                        } else state.shared.snapshot.visitAdjacentEdgeRefsForNodes(sourceIds, direction, edgeVisitBound, consumeGlobal);
+                    };
 					if (traversal.getDirection() == "out" || traversal.getDirection() == "both") {
 						visitGlobalDirection(storage::LogicalGraphReadDirection::LGRD_OUTGOING);
 					}
@@ -2763,14 +2833,29 @@
 				pending.clear();
 				return continueVisitor;
 			};
+            // Account exhaustive-provider nonmatching references without binding or
+            // authenticating unrelated source nodes. Only the extra counters allocate.
+            detail::BudgetMemoryResource unmatchedMemory(state.shared.materialized_budget);
+            utils::AdmissionPmrUnorderedMap<uint64_t, size_t> unmatchedVisits{&unmatchedMemory};
+            const auto unmatchedCount = [&](uint64_t id) -> size_t {
+                const auto i = unmatchedVisits.find(id);
+                return i == unmatchedVisits.end() ? 0U : i->second;
+            };
+            const auto perNodeExhausted = [&](uint64_t id, size_t matched) {
+                const size_t limit = state.shared.bounds.maximum_edges_per_node;
+                return matched >= limit || unmatchedCount(id) >= limit - matched;
+            };
 			const auto consumeTopology = [&](const storage::LogicalGraphEdgeTopology &edge,
 											 const uint64_t typeToken = 0U) {
 				checkGuard(state);
 				validateEdge(edge);
-				if (edgeRecords == state.shared.bounds.maximum_edge_records) {
-					throw std::runtime_error("logical-plan direct traversal exceeded its global Edge bound");
-				}
-				incrementBounded(edgeRecords, "logical-plan direct traversal Edge counter overflowed");
+				if (state.shared.ordinary_relationship_visits == state.shared.bounds.maximum_edge_records) {
+                    if (!flushPending()) return false;
+                    throw std::runtime_error("logical-plan direct traversal exceeded its global Edge bound");
+                }
+                ++state.shared.ordinary_relationship_visits;
+                debug::PerfTrace::addValue("ordinary_cap.examined",1);
+                incrementBounded(edgeRecords, "logical-plan direct traversal Edge counter overflowed");
 				incrementBounded(state.task.stats.edges_scanned, "logical-plan read runtime Edge counter overflowed");
 
 				const uint64_t sourceId = traversal.getDirection() == "out" ? edge.source_node_id : edge.target_node_id;
@@ -2800,19 +2885,21 @@
 					}
 				} else {
 					auto source = std::ranges::lower_bound(sources, sourceId, {}, &SourceRow::node_id);
-					if (source == sources.end() || source->node_id != sourceId ||
-						source->edges_seen == state.shared.bounds.maximum_edges_per_node) {
-						return true;
-					}
+					if (source == sources.end() || source->node_id != sourceId) return true;
+                    if (perNodeExhausted(sourceId, source->edges_seen)) {
+                        if (!flushPending()) return false;
+                        throw std::runtime_error("logical-plan direct traversal exceeded its per-Node Edge bound");
+                    }
 					incrementBounded(source->edges_seen,
 									 "logical-plan direct traversal per-Node Edge counter overflowed");
 					sourceOrdinal = static_cast<size_t>(source - sources.begin());
 				}
 				if (globalEdgePath) {
 					SourceRow &source = sources[sourceOrdinal];
-					if (source.edges_seen == state.shared.bounds.maximum_edges_per_node) {
-						return true;
-					}
+					if (perNodeExhausted(sourceId, source.edges_seen)) {
+                        if (!flushPending()) return false;
+                        throw std::runtime_error("logical-plan direct traversal exceeded its per-Node Edge bound");
+                    }
 					incrementBounded(source.edges_seen,
 									 "logical-plan direct traversal per-Node Edge counter overflowed");
 				}
@@ -2821,17 +2908,51 @@
 					return true;
 				}
 				pending.push_back({{edge.edge_id, edge.source_node_id, edge.target_node_id, {}}, typeToken, sourceOrdinal});
-				return pending.size() != edgeBatchCapacity || flushPending();
+				return (pending.size() != edgeBatchCapacity &&
+                        state.shared.ordinary_relationship_visits != state.shared.bounds.maximum_edge_records &&
+                        !perNodeExhausted(sourceId, sources[sourceOrdinal].edges_seen)) || flushPending();
 			};
-			const size_t edgeVisitBound = checkedSizeAdd(state.shared.bounds.maximum_edge_records, 1U,
+			const size_t edgeVisitBound = checkedSizeAdd(state.shared.bounds.maximum_edge_records - state.shared.ordinary_relationship_visits, 1U,
 														 "logical-plan direct traversal Edge bound overflowed");
 			if (traversal.getEdgeType().empty() || relationshipTypeToken.has_value()) {
-				state.shared.snapshot.visitEdgeRefsForTypePredicate(edgeVisitBound, relationshipTypeToken, [&consumeTopology, &relationshipTypeToken](
+				state.shared.snapshot.visitEdgeRefsForTypePredicate(edgeVisitBound, relationshipTypeToken, [&](
 																	 const storage::EntityRef &reference) {
 					validateEdgeRef(reference, "logical-plan direct traversal received an invalid or Node reference");
 					if (relationshipTypeToken.has_value() && reference.type_token != *relationshipTypeToken) {
-						return true;
-					}
+                        // An exhaustive-provider fallback may deliver unrelated references.
+                        // Charge actual visits without introducing new authentication of unrelated sources.
+                        if (state.shared.ordinary_relationship_visits == state.shared.bounds.maximum_edge_records) {
+                            if (!flushPending()) return false;
+                            throw std::runtime_error("logical-plan direct traversal exceeded its global Edge bound");
+                        }
+                        ++state.shared.ordinary_relationship_visits;
+                        debug::PerfTrace::addValue("ordinary_cap.examined",1);
+                        debug::PerfTrace::addValue("ordinary_cap.direct_unmatched",1);
+                        const uint64_t sourceId = traversal.getDirection() == "out" ?
+                                reference.source_node_id : reference.target_node_id;
+                        size_t matched = 0U;
+                        bool countSource = globalEdgePath;
+                        if (globalEdgePath) {
+                            const auto existing = sourceOrdinals.find(sourceId);
+                            if (existing != sourceOrdinals.end()) matched = sources[existing->second].edges_seen;
+                        } else {
+                            const auto source = std::ranges::lower_bound(sources, sourceId, {}, &SourceRow::node_id);
+                            if (source != sources.end() && source->node_id == sourceId) {
+                                countSource = true;
+                                matched = source->edges_seen;
+                            }
+                        }
+                        if (countSource) {
+                            if (perNodeExhausted(sourceId, matched)) {
+                                if (!flushPending()) return false;
+                                throw std::runtime_error("logical-plan direct traversal exceeded its per-Node Edge bound");
+                            }
+                            // Allocation is charged to the actual parent and shared materialized budget.
+                            ++unmatchedVisits[sourceId];
+                        }
+                        return (state.shared.ordinary_relationship_visits != state.shared.bounds.maximum_edge_records &&
+                                (!countSource || !perNodeExhausted(sourceId, matched))) || flushPending();
+                    }
 					return consumeTopology(
 							{reference.entity_id, reference.source_node_id, reference.target_node_id, {}},
 							reference.type_token);

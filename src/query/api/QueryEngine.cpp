@@ -1,3 +1,5 @@
+#include "graph/storage/relocatable/adjacency/QueryAdjacencyReuse.hpp"
+#include <cstdlib>
 #include "graph/query/execution/LogicalPlanReadRuntime.hpp"
 /**
  * @file QueryEngine.cpp
@@ -916,8 +918,48 @@ namespace graph::query {
 			return runtime.executeToQueryResult(executionRoot, logicalReadOptions_.bounds, logicalContext);
 		};
 		if (!profilePlan) {
-			return executeOverlayRoot();
-		}
+            // Keep the ordinary logical read runtime byte-for-byte unchanged.
+            // Experimental intent lives at the explicit transaction query boundary.
+            bool enable=false;
+            const char* flag=std::getenv("ZYX_A871_REUSE");
+            if (flag && std::string_view(flag)=="1" && ctx.execMode==ExecMode::EM_READ_ONLY
+                    && !plan.mutatesData && !plan.mutatesSchema && logicalContext.resource_account
+                    && logicalContext.resource_account->available()>=storage::QueryAdjacencyReuse::advisoryHeadroom) {
+                const auto eligible=[&] {
+                    const logical::LogicalOperator *op=&executionRoot;
+                    bool sawTraversal=false;
+                    for(unsigned depth=0;depth<10;++depth) {
+                        auto type=op->getType();
+                        if(type==logical::LogicalOpType::LOP_NODE_SCAN)return sawTraversal;
+                        if(type==logical::LogicalOpType::LOP_TRAVERSAL) {
+                            if(sawTraversal)return false;
+                            const auto &tr=dynamic_cast<const logical::LogicalTraversal&>(*op);
+                            if(tr.getDirection()!="out" && tr.getDirection()!="in")return false;
+                            if(!tr.getTargetProperties().empty() || !tr.getEdgeProperties().empty())return false;
+                            sawTraversal=true;
+                        } else if(sawTraversal || (type!=logical::LogicalOpType::LOP_FILTER
+                                && type!=logical::LogicalOpType::LOP_PROJECT && type!=logical::LogicalOpType::LOP_AGGREGATE
+                                && type!=logical::LogicalOpType::LOP_SORT))return false;
+                        execution::detail::ResourceLease credit(logicalContext.resource_account);
+                        credit.set(utils::detail::standardAllocatorRequestBytes(sizeof(logical::LogicalOperator*),alignof(logical::LogicalOperator*)));
+                        const auto children=op->getChildren();
+                        if(children.size()!=1U||!children.front())return false;
+                        op=children.front();
+                    }
+                    return false;
+                };
+                try {enable=eligible();}
+                catch(const execution::detail::ResourceAdmissionDenied&) {}
+            }
+            if(enable || storage::QueryAdjacencyReuse::current) {
+                // Only an existing guarded zero-revision native base call grants
+                // immutable access, so no generic overlay is advertised immutable.
+                storage::QueryAdjacencyReuse scope(enable,false);
+                if(enable) debug::PerfTrace::addValue("a871.scope_enabled",1);
+                return executeOverlayRoot();
+            }
+            return executeOverlayRoot();
+        }
 		detail::LogicalProfileObservation observation(logicalContext, logicalReadOptions_.bounds.maximum_materialized_bytes);
         const auto started = std::chrono::steady_clock::now();
 		return addLogicalProfileSummary(executeOverlayRoot(), started, logicalContext, observation);

@@ -106,6 +106,8 @@
 			utils::AdmissionPmrUnorderedMap<uint64_t, storage::LogicalGraphEdge> edge_cache{&entity_cache_memory};
 			size_t materialized_cache_bytes = 0U;
 			std::optional<detail::BoundExecutionProgram> bound_program{};
+            // Isolation prototype: query-wide examined native reference visits.
+            size_t ordinary_relationship_visits = 0U;
 		};
 
         struct BorrowedPatternNode {

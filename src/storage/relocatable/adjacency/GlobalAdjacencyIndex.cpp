@@ -1,3 +1,5 @@
+#include "graph/storage/relocatable/adjacency/QueryAdjacencyReuse.hpp"
+#include "graph/debug/PerfTrace.hpp"
 /**
  * @file GlobalAdjacencyIndex.cpp
  * @brief Global ordinary-graph adjacency range reader.
@@ -84,6 +86,7 @@ namespace graph::storage {
 			boundaryKeyBytes = bytes;
 			admitCapacity(result.edge_ids.capacity());
 		};
+        if (!QueryAdjacencyReuse::current || !QueryAdjacencyReuse::current->enabled) {
 		{
 			BTreeIndex::RangeCursor cursor = index_.openRangeCursor(
 				snapshot, lowerBound, maximumEntries + 1U, BufferPoolReadHint::BPRH_NORMAL);
@@ -115,7 +118,86 @@ namespace graph::storage {
 			result.edge_ids.push_back(key.edge_id);
 		}
 		}
-		// The cursor may still own a boundary key when lookahead stops this scan.
+        } else {
+            auto *reuse=QueryAdjacencyReuse::current;
+            auto owner=reuse && reuse->enabled ? utils::OwnedAllocationScope::owner() : std::shared_ptr<std::pmr::memory_resource>{};
+            bool eligible=reuse && reuse->enabled && (reuse->directImmutable || reuse->overlayBasePermit) && !continuation.has_value()
+                && QueryAdjacencyReuse::sufficientHeadroom();
+            if(reuse && reuse->enabled) {
+                if(reuse->index && (reuse->index!=this || reuse->pin!=&snapshot
+                    || reuse->database!=snapshot.superblock().database_id
+                    || reuse->generation!=snapshot.superblock().generation
+                    || reuse->direction!=direction || reuse->owner.get()!=owner.get()
+                    || nodeId<=reuse->lastNode)) {
+                    // Never cache across a distinct identity, reversal, or reentry.
+                    reuse->cursor.reset();reuse->enabled=false;eligible=false;
+                }
+                if(!eligible) reuse->cursor.reset();
+            }
+            std::optional<BTreeIndex::RangeCursor> holder;
+            if(eligible) {
+                if(!reuse->index) {
+                    reuse->index=this;reuse->pin=&snapshot;reuse->database=snapshot.superblock().database_id;
+                    reuse->generation=snapshot.superblock().generation;reuse->direction=direction;reuse->owner=owner;
+                }
+                reuse->lastNode=nodeId;
+                if(reuse->cursor && reuse->cursor->resetWithinCertifiedLeaf(snapshot,lowerBound,maximumEntries+1U)) {
+                    holder.emplace(std::move(*reuse->cursor));reuse->cursor.reset();
+                    debug::PerfTrace::addValue("a871.same_leaf_hits",1);
+                } else {reuse->cursor.reset();}
+            }
+            if(!holder) {
+                holder.emplace(index_.openRangeCursor(snapshot,lowerBound,maximumEntries+1U,BufferPoolReadHint::BPRH_NORMAL));
+                if(eligible) debug::PerfTrace::addValue("a871.fresh_cursor",1);
+            }
+            auto &cursor=*holder;
+            const bool borrowed=eligible && cursor.canRetainQueryLeaf();
+            const auto consume=[&](const BTreePageEntry *entry) -> bool {
+			if (entry->value_or_child != 0U) {
+				throw FormatException(FormatError::FERR_INVALID_STATE,
+								  "global adjacency tree decoded a nonempty leaf value");
+			}
+			const GlobalAdjacencyKey key = AdjacencyKeyCodec::decode(entry->key);
+			if (key.direction != direction || key.node_id != nodeId) {
+				return false;
+			}
+			if (result.edge_ids.size() == maximumEntries) {
+				result.continuation = {snapshot.superblock().generation, direction, nodeId, result.edge_ids.back(),
+                    snapshot.superblock().database_id};
+				return false;
+			}
+			if (result.edge_ids.size() == result.edge_ids.capacity()) {
+				const size_t capacity = result.edge_ids.capacity();
+				const size_t next = capacity == 0U ? std::min<size_t>(maximumEntries, 16U)
+					: (capacity > maximumEntries / 2U ? maximumEntries : capacity * 2U);
+				if (next > std::numeric_limits<size_t>::max() - capacity) {
+					throw FormatException(FormatError::FERR_ARITHMETIC_OVERFLOW, "global adjacency growth peak overflowed");
+				}
+				admitCapacity(capacity + next);
+				result.edge_ids.reserve(next);
+				admitCapacity(result.edge_ids.capacity());
+			}
+            result.edge_ids.push_back(key.edge_id);
+            return true;
+            };
+            if(borrowed) {
+                while(const auto *entry=cursor.nextBorrowedForQuery(admitBoundary)) {
+                    if(!consume(entry)) break;
+                }
+                // Any previous-leaf boundary key was charged through this call's
+                // admission callback. Never retain it across that lifetime.
+                if (!result.continuation && cursor.canRetainQueryLeaf()
+                    && QueryAdjacencyReuse::sufficientHeadroom()) {
+                    reuse->cursor.emplace(std::move(cursor));
+                    debug::PerfTrace::addValue("a871.retained_cursor",1);
+                }
+            } else {
+                while(const auto entry=cursor.next(admitBoundary)) {
+                    if(!consume(&*entry)) break;
+                }
+            }
+        }
+        // The cursor may still own a boundary key when lookahead stops this scan.
 		// Reconcile only after its storage has actually been released.
 		boundaryKeyBytes = 0U;
 		admitCapacity(result.edge_ids.capacity());
@@ -126,6 +208,7 @@ namespace graph::storage {
 			const GlobalAdjacencyDirection direction, const std::span<const uint64_t> nodeIds,
 			const size_t maximumEntries, const std::function<bool(uint64_t, uint64_t)> &visitor,
 			const std::function<void(size_t)> &boundaryKeyAdmission) const {
+        if(auto *active=QueryAdjacencyReuse::current;active && active->enabled) {active->cursor.reset();active->enabled=false;}
 		if (!snapshot.isValid() || !isDirection(direction) || nodeIds.empty() || maximumEntries == 0U || !visitor) {
 			throw FormatException(FormatError::FERR_INVALID_HEADER,
 								  "global adjacency multi-node scan requires a snapshot, nodes, bound, and visitor");
